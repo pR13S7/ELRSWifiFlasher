@@ -120,8 +120,7 @@ void setup() {
     snprintf(ssid, sizeof(ssid), "RX_OTA_BRIDGE_%04X", (uint16_t)(ESP.getChipId() & 0xFFFF));
     WiFi.softAP(ssid);
 
-    const char* headerKeys[] = { "X-MD5", "X-FileSize" };
-    server.collectHeaders(headerKeys, 2);
+    server.collectHeaders("X-MD5", "X-FileSize");
 
     server.on("/info", HTTP_GET, handleInfo);
     server.on("/update", HTTP_POST, handleUpdateFinish, handleUpdateUpload);
