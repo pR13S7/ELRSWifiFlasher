@@ -14,6 +14,8 @@ param(
     [int]$Stage1WaitSec         = 0,
     [int]$MaxRetries            = 3,
     [int]$FailureCooldownSec    = 45,
+    [int]$PromptAfterScans      = 3,
+    [switch]$NoManualPrompt,
     [switch]$AllowReflash,
     [switch]$ForceNonDout,
     [switch]$ScanOnly
@@ -898,8 +900,70 @@ function Parse-CurlResponse([string]$raw) {
     }
 }
 
+function Select-ManualStage1Network {
+    param(
+        [object[]]$Networks,
+        $DoneBssids,
+        [string]$DefaultPassword,
+        [string]$SourcePattern
+    )
+
+    $displayList = @($Networks | Select-Object -First 20)
+    Write-Host ""
+    Write-Host "No stock Wi-Fi matched '$SourcePattern'." -ForegroundColor Yellow
+    Write-Host "=== Visible Wi-Fi Networks ===" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $displayList.Count; $i++) {
+        $n = $displayList[$i]
+        $secText = if ($n.IsOpen) { "Open" } else { "Secured" }
+        $doneTag = if ($DoneBssids.Contains($n.BSSID)) { " [FLASHED]" } else { "" }
+        Write-Host ("  [{0,2}] {1,-32} ({2}, {3,3}%, {4}){5}" -f ($i + 1), $n.SSID, $n.BSSID, $n.Signal, $secText, $doneTag) -ForegroundColor Gray
+    }
+    if ($Networks.Count -gt $displayList.Count) {
+        Write-Host ("  ... showing top {0} of {1} networks by signal" -f $displayList.Count, $Networks.Count) -ForegroundColor DarkGray
+    }
+
+    while ($true) {
+        $choice = Read-Host "Select Wi-Fi [1-$($displayList.Count)] to flash as Stage 1, [Enter/R] rescan, [A] auto-scan silently"
+        if ([string]::IsNullOrWhiteSpace($choice) -or $choice.Trim().ToUpperInvariant() -eq "R") {
+            return [PSCustomObject]@{ Action = "Rescan"; Network = $null; Password = "" }
+        }
+        if ($choice.Trim().ToUpperInvariant() -eq "A") {
+            return [PSCustomObject]@{ Action = "AutoOnly"; Network = $null; Password = "" }
+        }
+        if ($choice -match '^\d+$') {
+            $idx = [int]$choice - 1
+            if ($idx -ge 0 -and $idx -lt $displayList.Count) {
+                $picked = $displayList[$idx]
+                $pass = ""
+                if (-not $picked.IsOpen) {
+                    $pwInput = Read-Host "Password for '$($picked.SSID)' [Enter = '$DefaultPassword']"
+                    $pass = if ([string]::IsNullOrEmpty($pwInput)) { $DefaultPassword } else { $pwInput }
+                } else {
+                    Write-Host "[MANUAL] '$($picked.SSID)' is an open network (no password needed)." -ForegroundColor Gray
+                }
+                return [PSCustomObject]@{ Action = "Connect"; Network = $picked; Password = $pass }
+            }
+        }
+        Write-Host "Invalid choice. Enter 1-$($displayList.Count), R to rescan, or A for silent auto-scan." -ForegroundColor Yellow
+    }
+}
+
+function Test-ManualPickerHotkey {
+    try {
+        while ([Console]::KeyAvailable) {
+            $k = [Console]::ReadKey($true)
+            if ($k.Key -eq [ConsoleKey]::M) { return $true }
+        }
+    } catch {}
+    return $false
+}
+
 # 7. Conveyor loop
-$doneCount = 0
+$doneCount           = 0
+$emptyScans          = 0
+$silentAutoScan      = $false
+$sessionCustomStage1 = @{}
+$pendingManual       = $null
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -917,12 +981,18 @@ if ($ScanOnly) {
     Write-Host "  MD5      : $targetMd5" -ForegroundColor Gray
     Write-Host "  Pattern  : $SourcePattern" -ForegroundColor Gray
     Write-Host "  Skip DB  : $($doneBssids.Count) already flashed BSSIDs" -ForegroundColor Gray
+    if (-not $NoManualPrompt) {
+        Write-Host "  Manual   : Press 'M' anytime (or wait $PromptAfterScans scans) to pick Wi-Fi manually" -ForegroundColor DarkGray
+    }
 }
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 try {
     while ($true) {
-        $nets = @(Get-VisibleNetworks)
+        $nets = @()
+        if ($null -eq $pendingManual) {
+            $nets = @(Get-VisibleNetworks)
+        }
 
         if ($ScanOnly) {
             $matches = @($nets | Where-Object {
@@ -944,12 +1014,17 @@ try {
         }
 
         # STAGE 2 (priority): RX_OTA_BRIDGE* -> Final target firmware
-        $bridgeNet = $nets | Where-Object {
-            ($_.SSID -match "^$([regex]::Escape($BridgePrefix))") -and
-            (Test-BssidEligible $_.BSSID)
-        } | Select-Object -First 1
+        $bridgeNet = if ($null -eq $pendingManual) {
+            $nets | Where-Object {
+                ($_.SSID -match "^$([regex]::Escape($BridgePrefix))") -and
+                (Test-BssidEligible $_.BSSID)
+            } | Select-Object -First 1
+        } else {
+            $null
+        }
 
         if ($bridgeNet) {
+            $emptyScans = 0
             $bSsid  = $bridgeNet.SSID
             $bBssid = $bridgeNet.BSSID
             Write-Host "`n[STAGE 2] Found '$bSsid' ($bBssid, $($bridgeNet.Signal)%) -> connecting..." -ForegroundColor Yellow
@@ -1069,31 +1144,54 @@ try {
             continue
         }
 
-        # STAGE 1: Stock ExpressLRS / MILELRS -> bridge firmware
-        $srcNet = $nets | Where-Object {
-            ($_.SSID -match $SourcePattern) -and
-            ([string]::IsNullOrEmpty($IgnorePattern) -or ($_.SSID -notmatch $IgnorePattern)) -and
-            (Test-BssidEligible $_.BSSID)
-        } | Select-Object -First 1
+        # STAGE 1: Stock ExpressLRS / MILELRS (or manually selected Wi-Fi) -> bridge firmware
+        $isManualPick = $false
+        $manualPass   = ""
+        $srcNet       = $null
+
+        if ($null -ne $pendingManual) {
+            $isManualPick  = $true
+            $srcNet        = $pendingManual.Network
+            $manualPass    = $pendingManual.Password
+            $pendingManual = $null
+        } else {
+            $srcNet = $nets | Where-Object {
+                (
+                    (($_.SSID -match $SourcePattern) -and ([string]::IsNullOrEmpty($IgnorePattern) -or ($_.SSID -notmatch $IgnorePattern))) -or
+                    $sessionCustomStage1.ContainsKey($_.SSID)
+                ) -and
+                (Test-BssidEligible $_.BSSID)
+            } | Select-Object -First 1
+        }
 
         if ($srcNet) {
+            $emptyScans = 0
             $sSsid  = $srcNet.SSID
             $sBssid = $srcNet.BSSID
-            $pass   = if ($srcNet.IsOpen) { "" } else { $SourcePassword }
+            $pass   = if ($srcNet.IsOpen) {
+                ""
+            } elseif ($isManualPick) {
+                $manualPass
+            } elseif ($sessionCustomStage1.ContainsKey($sSsid)) {
+                $sessionCustomStage1[$sSsid]
+            } else {
+                $SourcePassword
+            }
 
-            Write-Host "`n[STAGE 1] Found '$sSsid' ($sBssid, $($srcNet.Signal)%, open=$($srcNet.IsOpen)) -> connecting..." -ForegroundColor Cyan
+            $pickTag = if ($isManualPick) { " [MANUAL]" } else { "" }
+            Write-Host "`n[STAGE 1]$pickTag Found '$sSsid' ($sBssid, $($srcNet.Signal)%, open=$($srcNet.IsOpen)) -> connecting..." -ForegroundColor Cyan
             $stage1Ok = $false
 
             try {
                 $conn = Connect-Ssid $sSsid $pass $Stage1Ip 20
                 if (-not $conn.Connected) {
-                    Write-Host "[STAGE 1] Cannot reach ${Stage1Ip}:80 on '$sSsid', retrying..." -ForegroundColor Red
-                    Register-BssidFailure $sBssid "stage1 connect timeout"
+                    Write-Host "[STAGE 1] Cannot reach ${Stage1Ip}:80 on '$sSsid' (wrong password or not a receiver AP), retrying..." -ForegroundColor Red
+                    if (-not $isManualPick) { Register-BssidFailure $sBssid "stage1 connect timeout" }
                     continue
                 }
                 if ($conn.ActualBssid) {
                     $sBssid = $conn.ActualBssid
-                    if (-not (Test-BssidEligible $sBssid)) {
+                    if ((-not $isManualPick) -and (-not (Test-BssidEligible $sBssid))) {
                         Write-Host "[STAGE 1] Connected BSSID $sBssid is already flashed or on cooldown, skipping..." -ForegroundColor DarkYellow
                         continue
                     }
@@ -1143,13 +1241,39 @@ try {
 
             if ($stage1Ok) {
                 Clear-BssidFailure $sBssid
+                if ($isManualPick) {
+                    $sessionCustomStage1[$sSsid] = $pass
+                    # If user manually re-selected a previously flashed BSSID, temporarily allow its Stage 2 bridge too
+                    if ($doneBssids.Contains($sBssid)) { [void]$doneBssids.Remove($sBssid) }
+                    Write-Host "[INFO] Saved '$sSsid' for automatic Stage 1 matching in this session." -ForegroundColor Gray
+                }
                 Write-Host "[STAGE 1] OK! Waiting ${Stage1WaitSec}s for reboot -> ${BridgePrefix}_XXXXXX (KEEP POWER ON)..." -ForegroundColor Cyan
                 Start-Sleep -Seconds $Stage1WaitSec
             } else {
-                Write-Host "[STAGE 1] Failed for $sBssid, retrying..." -ForegroundColor Red
-                Register-BssidFailure $sBssid "stage1 upload failed"
+                Write-Host "[STAGE 1] Failed for $sBssid." -ForegroundColor Red
+                if (-not $isManualPick) { Register-BssidFailure $sBssid "stage1 upload failed" }
                 try { [console]::Beep(400, 350) } catch {}
                 Start-Sleep -Seconds 2
+            }
+            continue
+        }
+
+        $emptyScans++
+        $hotkeyPressed = Test-ManualPickerHotkey
+        $shouldPromptManual = (-not $NoManualPrompt) -and ($nets.Count -gt 0) -and (
+            $hotkeyPressed -or
+            ((-not $silentAutoScan) -and ($PromptAfterScans -gt 0) -and ($emptyScans -ge $PromptAfterScans))
+        )
+
+        if ($shouldPromptManual) {
+            $emptyScans = 0
+            $manualChoice = Select-ManualStage1Network -Networks $nets -DoneBssids $doneBssids -DefaultPassword $SourcePassword -SourcePattern $SourcePattern
+            if ($manualChoice.Action -eq "Connect") {
+                $pendingManual = $manualChoice
+                continue
+            } elseif ($manualChoice.Action -eq "AutoOnly") {
+                $silentAutoScan = $true
+                Write-Host "[INFO] Auto-scanning silently (press 'M' anytime to pick a Wi-Fi manually)." -ForegroundColor Gray
             }
             continue
         }

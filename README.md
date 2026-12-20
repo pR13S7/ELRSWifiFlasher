@@ -108,6 +108,8 @@ The script guides you through:
 3. Picking a `.bin` from `firmware/<chip>/targets/`, pasting/dragging any path, or pressing `B` to browse
 4. Confirming the Stage 1 Wi-Fi password (`Enter` keeps default `expresslrs`)
 
+If no stock receiver AP matching `-SourcePattern` is found after a few scans (default `3`, configurable via `-PromptAfterScans`), or whenever you press `M` during scanning, the script lists the visible Wi-Fi networks it detected so you can pick one manually (e.g., a custom-named MILELRS AP) and enter its password. Once Stage 1 succeeds on a manually chosen network, that SSID and password are remembered for the rest of the session so additional receivers with the same AP name flash automatically.
+
 ### Non-Interactive / CLI Mode
 
 ```powershell
@@ -144,6 +146,8 @@ Stop the conveyor at any time with `Ctrl+C`.
 | `-Stage1WaitSec` | From `chips.json` | Seconds to wait for Stage 1 reboot into the bridge |
 | `-MaxRetries` | `3` | Consecutive failures per BSSID before cooldown |
 | `-FailureCooldownSec` | `45` | Cooldown seconds after hitting `-MaxRetries` |
+| `-PromptAfterScans` | `3` | Empty scans before prompting with visible Wi-Fi networks (`0` disables auto-prompt) |
+| `-NoManualPrompt` | *(switch)* | Disable interactive manual Wi-Fi selection during scanning |
 | `-AllowReflash` | *(switch)* | Allow flashing BSSIDs already listed in `flashed_bssids.txt` |
 | `-ForceNonDout` | *(switch)* | Override the ESP8285 DOUT (`0x03`) flash-mode safety block |
 | `-ScanOnly` | *(switch)* | Scan and display matching APs without connecting or flashing |
