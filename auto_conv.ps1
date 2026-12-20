@@ -1,16 +1,17 @@
 param(
+    [string]$Chip               = "",
     [string]$TargetSource       = "",
     [string]$BridgeFirmware     = "",
-    [string]$SourcePattern      = "^(ExpressLRS|MILELRS)",
+    [string]$SourcePattern      = "",
     [string]$IgnorePattern      = "",
     [string]$SourcePassword     = "expresslrs",
     [string]$BridgePrefix       = "RX_OTA_BRIDGE",
-    [string]$Stage1Ip           = "10.0.0.1",
-    [string]$Stage2Ip           = "192.168.4.1",
+    [string]$Stage1Ip           = "",
+    [string]$Stage2Ip           = "",
     [string]$Interface          = "",
-    [string]$WorkDir            = "",
-    [int]$EbootWaitSec          = 18,
-    [int]$Stage1WaitSec         = 9,
+    [string]$LogsDir            = "",
+    [int]$EbootWaitSec          = 0,
+    [int]$Stage1WaitSec         = 0,
     [int]$MaxRetries            = 3,
     [int]$FailureCooldownSec    = 45,
     [switch]$AllowReflash,
@@ -213,13 +214,16 @@ function Normalize-UserPath([string]$rawPath) {
     return $rawPath.Trim().Trim('"').Trim("'")
 }
 
-function Open-FirmwareFileDialog([string]$title, [string]$filter) {
+function Open-FirmwareFileDialog([string]$title, [string]$filter, [string]$initialDir = "") {
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $dlg = New-Object System.Windows.Forms.OpenFileDialog
         $dlg.Title = $title
         $dlg.Filter = $filter
         $dlg.CheckFileExists = $true
+        if ($initialDir -and (Test-Path -LiteralPath $initialDir -PathType Container)) {
+            $dlg.InitialDirectory = $initialDir
+        }
         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             return $dlg.FileName
         }
@@ -283,7 +287,96 @@ function Get-WifiAdapters {
     return $adapters
 }
 
-function Resolve-TargetFirmwarePath([string]$explicitPath, [string]$cachedPath) {
+function Load-ChipCatalog([string]$projectRoot) {
+    $catalogPath = Join-Path $projectRoot "chips.json"
+    if (Test-Path -LiteralPath $catalogPath -PathType Leaf) {
+        return (Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json)
+    }
+    return [PSCustomObject]@{
+        defaultChip = "esp8285"
+        chips       = [PSCustomObject]@{
+            esp8285 = [PSCustomObject]@{
+                label             = "ESP8285 (1 MB internal DOUT flash)"
+                pioEnv            = "esp8285"
+                requireDout       = $true
+                stage1Format      = "gz"
+                maxBridgeRawBytes = 360000
+                maxBridgeGzBytes  = 280000
+                maxTargetBytes    = 700000
+                stage1WaitSec     = 9
+                ebootWaitSec      = 18
+                sourcePattern     = "^(ExpressLRS|MILELRS)"
+                stage1Ip          = "10.0.0.1"
+                stage2Ip          = "192.168.4.1"
+            }
+        }
+    }
+}
+
+function Get-FlashModeName([byte]$fmByte) {
+    switch ([int]$fmByte) {
+        0 { return "QIO" }
+        1 { return "QOUT" }
+        2 { return "DIO" }
+        3 { return "DOUT" }
+        default { return "UNKNOWN" }
+    }
+}
+
+function Select-ChipProfile($catalog, [string]$explicitChip, [string]$firmwareRoot, [bool]$interactive) {
+    $chipNames = @($catalog.chips.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($chipNames.Count -eq 0) { throw "No chip profiles defined in chips.json." }
+
+    if (-not [string]::IsNullOrWhiteSpace($explicitChip)) {
+        $match = $chipNames | Where-Object { $_ -ieq $explicitChip.Trim() } | Select-Object -First 1
+        if (-not $match) {
+            throw "Unknown chip '$explicitChip'. Available chips: $($chipNames -join ', ')"
+        }
+        return $match
+    }
+
+    $defaultChip = if ($catalog.defaultChip -and ($chipNames -contains $catalog.defaultChip)) {
+        $catalog.defaultChip
+    } else {
+        $chipNames[0]
+    }
+
+    if (-not $interactive -or $chipNames.Count -eq 1) {
+        return $defaultChip
+    }
+
+    Write-Host ""
+    Write-Host "=== Target Chip / Board Selection ===" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $chipNames.Count; $i++) {
+        $name = $chipNames[$i]
+        $cfg = $catalog.chips.$name
+        $tDir = Join-Path (Join-Path $firmwareRoot $name) "targets"
+        $bDir = Join-Path (Join-Path $firmwareRoot $name) "bridge"
+        $tCount = if (Test-Path -LiteralPath $tDir) { @(Get-ChildItem -LiteralPath $tDir -Filter "*.bin" -File).Count } else { 0 }
+        $hasBridge = (Test-Path -LiteralPath (Join-Path $bDir "ota_bridge.bin")) -or (Test-Path -LiteralPath (Join-Path $bDir "ota_bridge.bin.gz"))
+        $defMark = if ($name -eq $defaultChip) { " (default)" } else { "" }
+        $statusStr = "bridge={0}, targets={1}" -f ($(if ($hasBridge) { "ready" } else { "build" }), $tCount)
+        Write-Host ("  [{0}] {1,-8} - {2}{3} [{4}]" -f ($i + 1), $name, $cfg.label, $defMark, $statusStr) -ForegroundColor Gray
+    }
+
+    while ($true) {
+        $pick = Read-Host "Select chip number or name [Enter = '$defaultChip']"
+        if ([string]::IsNullOrWhiteSpace($pick)) {
+            return $defaultChip
+        }
+        if ($pick -match '^\d+$') {
+            $idx = [int]$pick - 1
+            if ($idx -ge 0 -and $idx -lt $chipNames.Count) {
+                return $chipNames[$idx]
+            }
+        }
+        $byName = $chipNames | Where-Object { $_ -ieq $pick.Trim() } | Select-Object -First 1
+        if ($byName) { return $byName }
+        Write-Host "Invalid selection. Enter a number 1-$($chipNames.Count) or chip name." -ForegroundColor Yellow
+    }
+}
+
+function Resolve-TargetFirmwarePath([string]$explicitPath, [string]$targetsDir, [string]$chipName) {
     if (-not [string]::IsNullOrWhiteSpace($explicitPath)) {
         $clean = Normalize-UserPath $explicitPath
         if (-not (Test-Path -LiteralPath $clean -PathType Leaf)) {
@@ -292,34 +385,54 @@ function Resolve-TargetFirmwarePath([string]$explicitPath, [string]$cachedPath) 
         return (Resolve-Path -LiteralPath $clean).Path
     }
 
-    $hasCache = Test-Path -LiteralPath $cachedPath -PathType Leaf
+    $localBins = @()
+    if (Test-Path -LiteralPath $targetsDir -PathType Container) {
+        $localBins = @(Get-ChildItem -LiteralPath $targetsDir -Filter "*.bin" -File | Sort-Object LastWriteTimeUtc -Descending)
+    }
+
     Write-Host ""
-    Write-Host "=== Target Receiver Firmware Selection ===" -ForegroundColor Cyan
-    if ($hasCache) {
-        $cLen = (Get-Item -LiteralPath $cachedPath).Length
-        $cMd5 = (Get-FileHash -LiteralPath $cachedPath -Algorithm MD5).Hash.ToLower()
-        Write-Host "Previously used target firmware is cached:" -ForegroundColor Gray
-        Write-Host "  $cachedPath ($cLen B, MD5=$cMd5)" -ForegroundColor Gray
+    Write-Host "=== Target Firmware Selection ($chipName) ===" -ForegroundColor Cyan
+    Write-Host "Drop .bin files in: $targetsDir" -ForegroundColor DarkGray
+
+    if ($localBins.Count -gt 0) {
+        for ($i = 0; $i -lt $localBins.Count; $i++) {
+            $f = $localBins[$i]
+            $hdr = [byte[]](Get-Content -LiteralPath $f.FullName -Encoding Byte -TotalCount 4 -ErrorAction SilentlyContinue)
+            $modeInfo = if ($hdr.Length -ge 3 -and $hdr[0] -eq 0xE9) { Get-FlashModeName $hdr[2] } else { "non-0xE9" }
+            $kb = [math]::Round($f.Length / 1024, 1)
+            Write-Host ("  [{0}] {1} ({2} KB, {3})" -f ($i + 1), $f.Name, $kb, $modeInfo) -ForegroundColor Gray
+        }
+    } else {
+        Write-Host "  (No .bin files found in $targetsDir yet)" -ForegroundColor DarkYellow
     }
 
     while ($true) {
-        $prompt = if ($hasCache) {
-            "Path to target ESP8285 .bin [Enter = reuse cached, 'B' = browse]"
+        $prompt = if ($localBins.Count -eq 1) {
+            "Select [1] (Enter = '$($localBins[0].Name)'), paste a .bin path, or 'B' to browse"
+        } elseif ($localBins.Count -gt 1) {
+            "Select [1-$($localBins.Count)], paste a .bin path, or 'B' to browse"
         } else {
-            "Path to target ESP8285 .bin [drag-and-drop path, or 'B' = browse]"
+            "Paste/drag-and-drop target .bin path, or type 'B' to browse"
         }
+
         $answer = Read-Host $prompt
         if ([string]::IsNullOrWhiteSpace($answer)) {
-            if ($hasCache) { return $cachedPath }
-            Write-Host "A target .bin firmware path is required." -ForegroundColor Yellow
+            if ($localBins.Count -eq 1) { return $localBins[0].FullName }
+            Write-Host "Please select a firmware number, paste a path, or type 'B'." -ForegroundColor Yellow
             continue
         }
         if ($answer.Trim().ToUpperInvariant() -eq "B") {
-            $picked = Open-FirmwareFileDialog "Select target ESP8285 receiver firmware (.bin)" "ESP8266/ESP8285 Firmware (*.bin)|*.bin|All Files (*.*)|*.*"
+            $picked = Open-FirmwareFileDialog "Select target $chipName firmware (.bin)" "Firmware Binary (*.bin)|*.bin|All Files (*.*)|*.*" $targetsDir
             if ($picked -and (Test-Path -LiteralPath $picked -PathType Leaf)) {
                 return (Resolve-Path -LiteralPath $picked).Path
             }
             continue
+        }
+        if ($answer -match '^\d+$' -and $localBins.Count -gt 0) {
+            $idx = [int]$answer - 1
+            if ($idx -ge 0 -and $idx -lt $localBins.Count) {
+                return $localBins[$idx].FullName
+            }
         }
         $clean = Normalize-UserPath $answer
         if (Test-Path -LiteralPath $clean -PathType Leaf) {
@@ -329,7 +442,7 @@ function Resolve-TargetFirmwarePath([string]$explicitPath, [string]$cachedPath) 
     }
 }
 
-# 3. Preflight checks
+# 3. Preflight checks & project paths
 if (-not (Get-Command "netsh.exe" -ErrorAction SilentlyContinue)) {
     throw "netsh.exe not found. Windows WLAN tools are required."
 }
@@ -337,16 +450,54 @@ if (-not $ScanOnly -and -not (Get-Command "curl.exe" -ErrorAction SilentlyContin
     throw "curl.exe not found in PATH. Install curl or use Windows 10/11 built-in curl.exe."
 }
 
-if ([string]::IsNullOrWhiteSpace($WorkDir)) {
-    $baseDir = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [IO.Path]::GetTempPath() }
-    $WorkDir = Join-Path $baseDir "ota_bridge"
+$projectRoot = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "platformio.ini")) {
+    $PSScriptRoot
+} elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot "ota_bridge\platformio.ini")) {
+    Join-Path $PSScriptRoot "ota_bridge"
+} else {
+    $PSScriptRoot
 }
-New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
-$bridgeGz  = Join-Path $WorkDir "ota_bridge.bin.gz"
-$targetBin = Join-Path $WorkDir "target_rx.bin"
-$logFile   = Join-Path $WorkDir "flashed_log.txt"
-$bssidFile = Join-Path $WorkDir "flashed_bssids.txt"
+$hasPioProject = Test-Path -LiteralPath (Join-Path $projectRoot "platformio.ini") -PathType Leaf
+$firmwareRoot  = Join-Path $projectRoot "firmware"
+$catalog       = Load-ChipCatalog $projectRoot
+
+$interactiveMode = (-not $ScanOnly) -and [string]::IsNullOrWhiteSpace($TargetSource)
+$Chip            = Select-ChipProfile $catalog $Chip $firmwareRoot $interactiveMode
+$chipCfg         = $catalog.chips.$Chip
+
+# Apply chip profile defaults unless explicitly overridden by CLI parameters
+if (-not $PSBoundParameters.ContainsKey("SourcePattern") -or [string]::IsNullOrWhiteSpace($SourcePattern)) {
+    $SourcePattern = [string]$chipCfg.sourcePattern
+}
+if (-not $PSBoundParameters.ContainsKey("Stage1Ip") -or [string]::IsNullOrWhiteSpace($Stage1Ip)) {
+    $Stage1Ip = [string]$chipCfg.stage1Ip
+}
+if (-not $PSBoundParameters.ContainsKey("Stage2Ip") -or [string]::IsNullOrWhiteSpace($Stage2Ip)) {
+    $Stage2Ip = [string]$chipCfg.stage2Ip
+}
+if (-not $PSBoundParameters.ContainsKey("Stage1WaitSec") -or $Stage1WaitSec -le 0) {
+    $Stage1WaitSec = [int]$chipCfg.stage1WaitSec
+}
+if (-not $PSBoundParameters.ContainsKey("EbootWaitSec") -or $EbootWaitSec -le 0) {
+    $EbootWaitSec = [int]$chipCfg.ebootWaitSec
+}
+
+$chipFirmwareDir = Join-Path $firmwareRoot $Chip
+$bridgeDir       = Join-Path $chipFirmwareDir "bridge"
+$targetsDir      = Join-Path $chipFirmwareDir "targets"
+if ([string]::IsNullOrWhiteSpace($LogsDir)) {
+    $LogsDir = Join-Path (Join-Path $projectRoot "logs") $Chip
+}
+
+New-Item -ItemType Directory -Path $bridgeDir -Force | Out-Null
+New-Item -ItemType Directory -Path $targetsDir -Force | Out-Null
+New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null
+
+$bridgeBinLocal = Join-Path $bridgeDir "ota_bridge.bin"
+$bridgeGzLocal  = Join-Path $bridgeDir "ota_bridge.bin.gz"
+$logFile        = Join-Path $LogsDir "flashed_log.txt"
+$bssidFile      = Join-Path $LogsDir "flashed_bssids.txt"
 
 # Optional Wi-Fi interface resolution (for multi-adapter setups)
 $wifiAdapters = @(Get-WifiAdapters)
@@ -359,7 +510,7 @@ if (-not [string]::IsNullOrWhiteSpace($Interface)) {
     } elseif ($wifiAdapters.Count -gt 0) {
         Write-Host "[WARN] Interface '$Interface' not found among detected Wi-Fi adapters. Passing to netsh as-is." -ForegroundColor DarkYellow
     }
-} elseif ($wifiAdapters.Count -gt 1 -and [string]::IsNullOrWhiteSpace($TargetSource)) {
+} elseif ($wifiAdapters.Count -gt 1 -and $interactiveMode) {
     Write-Host ""
     Write-Host "Multiple Wi-Fi adapters detected:" -ForegroundColor Cyan
     for ($i = 0; $i -lt $wifiAdapters.Count; $i++) {
@@ -378,98 +529,130 @@ if (-not [string]::IsNullOrWhiteSpace($Interface)) {
     $selectedGuid = $wifiAdapters[0].Guid
 }
 
-# 4. Prepare Stage 1 bridge firmware (unless -ScanOnly)
-$gzLen = 0
-$binLen = 0
-$fmName = ""
-$targetMd5 = ""
+# 4. Prepare Stage 1 bridge firmware (inside project firmware/<chip>/bridge/)
+$stage1Format     = [string]$chipCfg.stage1Format
+$stage1BridgePath = ""
+$stage1BridgeName = ""
+$stage1BridgeLen  = 0
+$targetPath       = ""
+$targetFileName   = ""
+$binLen           = 0
+$fmName           = ""
+$targetMd5        = ""
+$curlStageDir     = ""
 
 if (-not $ScanOnly) {
-    $pioDir = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "platformio.ini")) {
-        $PSScriptRoot
-    } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot "ota_bridge\platformio.ini")) {
-        Join-Path $PSScriptRoot "ota_bridge"
-    } else {
-        $null
-    }
+    $pioEnv = [string]$chipCfg.pioEnv
+    $curlStageDir = Join-Path ([IO.Path]::GetTempPath()) ("ota_bridge_stage_{0}" -f $PID)
+    $stage1BridgeName = if ($stage1Format -eq "gz") { "ota_bridge.bin.gz" } else { "ota_bridge.bin" }
 
     if (-not [string]::IsNullOrWhiteSpace($BridgeFirmware)) {
         $cleanBridge = Normalize-UserPath $BridgeFirmware
         if (-not (Test-Path -LiteralPath $cleanBridge -PathType Leaf)) {
             throw "Bridge firmware file not found: $cleanBridge"
         }
+        $cleanBridge = (Resolve-Path -LiteralPath $cleanBridge).Path
         $bBytes = [IO.File]::ReadAllBytes($cleanBridge)
         if ($bBytes.Length -lt 4) { throw "Bridge firmware file is too small: $cleanBridge" }
-        if ($bBytes[0] -eq 0x1F -and $bBytes[1] -eq 0x8B) {
-            if ((Resolve-Path -LiteralPath $cleanBridge).Path -ne (Resolve-Path -LiteralPath $bridgeGz -ErrorAction SilentlyContinue).Path) {
-                Copy-Item -LiteralPath $cleanBridge -Destination $bridgeGz -Force
-            }
-        } elseif ($bBytes[0] -eq 0xE9) {
-            if ($bBytes.Length -gt 360000) {
-                throw "Uncompressed bridge firmware is too large ($($bBytes.Length) B > 360000 B)."
-            }
-            Write-Host "[PREP] Compressing $cleanBridge -> $bridgeGz" -ForegroundColor Cyan
-            Compress-GzipFile $cleanBridge $bridgeGz
-        } else {
+
+        $isGz = ($bBytes[0] -eq 0x1F -and $bBytes[1] -eq 0x8B)
+        $isBin = ($bBytes[0] -eq 0xE9)
+        if (-not $isGz -and -not $isBin) {
             throw "Invalid bridge firmware header in $cleanBridge (expected raw 0xE9 .bin or gzip .bin.gz)."
         }
-    } elseif ($pioDir) {
-        $bridgeBin = Join-Path $pioDir ".pio\build\esp8285_ota_bridge\firmware.bin"
-        $needBuild = -not (Test-Path -LiteralPath $bridgeBin -PathType Leaf)
-        if (-not $needBuild) {
-            $binTime = (Get-Item -LiteralPath $bridgeBin).LastWriteTimeUtc
-            $watchFiles = @()
-            $iniPath = Join-Path $pioDir "platformio.ini"
-            if (Test-Path -LiteralPath $iniPath) { $watchFiles += (Get-Item -LiteralPath $iniPath) }
-            foreach ($sub in @("src", "include")) {
-                $subDir = Join-Path $pioDir $sub
-                if (Test-Path -LiteralPath $subDir) {
-                    $watchFiles += Get-ChildItem -LiteralPath $subDir -File -Recurse
+        if ($stage1Format -eq "gz") {
+            if ($isGz) {
+                $stage1BridgePath = $cleanBridge
+            } else {
+                if ($bBytes.Length -gt [int]$chipCfg.maxBridgeRawBytes) {
+                    throw "Uncompressed bridge firmware is too large ($($bBytes.Length) B > $($chipCfg.maxBridgeRawBytes) B)."
+                }
+                New-Item -ItemType Directory -Path $curlStageDir -Force | Out-Null
+                $stage1BridgePath = Join-Path $curlStageDir $stage1BridgeName
+                Write-Host "[PREP] Compressing $cleanBridge -> $stage1BridgePath" -ForegroundColor Cyan
+                Compress-GzipFile $cleanBridge $stage1BridgePath
+            }
+        } else {
+            if ($isGz) {
+                throw "Chip '$Chip' expects an uncompressed .bin bridge image for Stage 1, not a .gz file."
+            }
+            $stage1BridgePath = $cleanBridge
+        }
+    } else {
+        if ($hasPioProject) {
+            $pioBuildBin = Join-Path $projectRoot ".pio\build\$pioEnv\firmware.bin"
+            $expectedExport = if ($stage1Format -eq "gz") { $bridgeGzLocal } else { $bridgeBinLocal }
+
+            $needBuild = (-not (Test-Path -LiteralPath $expectedExport -PathType Leaf))
+            if (-not $needBuild) {
+                $exportTime = (Get-Item -LiteralPath $expectedExport).LastWriteTimeUtc
+                $watchFiles = @()
+                foreach ($rel in @("platformio.ini", "chips.json", "scripts\export_firmware.py")) {
+                    $p = Join-Path $projectRoot $rel
+                    if (Test-Path -LiteralPath $p -PathType Leaf) { $watchFiles += (Get-Item -LiteralPath $p) }
+                }
+                foreach ($sub in @("src", "include")) {
+                    $subDir = Join-Path $projectRoot $sub
+                    if (Test-Path -LiteralPath $subDir -PathType Container) {
+                        $watchFiles += Get-ChildItem -LiteralPath $subDir -File -Recurse
+                    }
+                }
+                foreach ($wf in $watchFiles) {
+                    if ($wf.LastWriteTimeUtc -gt $exportTime) {
+                        $needBuild = $true
+                        break
+                    }
                 }
             }
-            foreach ($wf in $watchFiles) {
-                if ($wf.LastWriteTimeUtc -gt $binTime) {
-                    $needBuild = $true
-                    break
+
+            if ($needBuild) {
+                $pio = Find-PlatformIoCli
+                if (-not $pio) {
+                    if (Test-Path -LiteralPath $expectedExport -PathType Leaf) {
+                        Write-Host "[WARN] PlatformIO CLI not found; reusing existing bridge binary at $expectedExport" -ForegroundColor DarkYellow
+                    } else {
+                        throw "PlatformIO CLI ('pio') not found and no prebuilt bridge found at $expectedExport. Install PlatformIO or pass -BridgeFirmware."
+                    }
+                } else {
+                    Write-Host "[PREP] Building '$pioEnv' bridge firmware via PlatformIO..." -ForegroundColor Cyan
+                    $buildRes = Invoke-Native -FilePath $pio -Arguments @("run", "-e", $pioEnv) -WorkingDirectory $projectRoot
+                    if ($buildRes.Output) { Write-Host $buildRes.Output }
+                    if ($buildRes.ExitCode -ne 0) {
+                        throw "PlatformIO build failed for environment '$pioEnv' (exit $($buildRes.ExitCode))."
+                    }
                 }
             }
-        }
 
-        if ($needBuild) {
-            $pio = Find-PlatformIoCli
-            if (-not $pio) {
-                throw "PlatformIO CLI ('pio') not found in PATH or standard install locations. Install PlatformIO or pass -BridgeFirmware."
-            }
-            Write-Host "[PREP] Building ota_bridge via PlatformIO ($pio)..." -ForegroundColor Cyan
-            $buildRes = Invoke-Native -FilePath $pio -Arguments @("run") -WorkingDirectory $pioDir
-            if ($buildRes.Output) { Write-Host $buildRes.Output }
-            if ($buildRes.ExitCode -ne 0) {
-                throw "PlatformIO build failed (exit $($buildRes.ExitCode))."
+            # Fallback export if pio built firmware.bin without post-script
+            if ((-not (Test-Path -LiteralPath $expectedExport -PathType Leaf)) -and (Test-Path -LiteralPath $pioBuildBin -PathType Leaf)) {
+                Copy-Item -LiteralPath $pioBuildBin -Destination $bridgeBinLocal -Force
+                Compress-GzipFile $bridgeBinLocal $bridgeGzLocal
             }
         }
 
-        if (-not (Test-Path -LiteralPath $bridgeBin -PathType Leaf)) {
-            throw "Expected built firmware not found at $bridgeBin"
-        }
+        $stage1BridgePath = if ($stage1Format -eq "gz") { $bridgeGzLocal } else { $bridgeBinLocal }
 
-        $rawBridgeLen = (Get-Item -LiteralPath $bridgeBin).Length
-        if ($rawBridgeLen -gt 360000) {
-            throw "Uncompressed bridge firmware is too large ($rawBridgeLen B > 360000 B) for ESP8285 1 MB OTA headroom."
+        if (Test-Path -LiteralPath $bridgeBinLocal -PathType Leaf) {
+            $rawBridgeLen = (Get-Item -LiteralPath $bridgeBinLocal).Length
+            if ($rawBridgeLen -gt [int]$chipCfg.maxBridgeRawBytes) {
+                throw "Uncompressed bridge firmware is too large for $Chip ($rawBridgeLen B > $($chipCfg.maxBridgeRawBytes) B)."
+            }
         }
+    }
 
-        $needGz = (-not (Test-Path -LiteralPath $bridgeGz -PathType Leaf)) -or
-                  ((Get-Item -LiteralPath $bridgeBin).LastWriteTimeUtc -gt (Get-Item -LiteralPath $bridgeGz).LastWriteTimeUtc)
-        if ($needGz) {
-            Write-Host "[PREP] Compressing bridge firmware ($rawBridgeLen B) -> $bridgeGz" -ForegroundColor Cyan
-            Compress-GzipFile $bridgeBin $bridgeGz
-        }
-    } elseif (-not (Test-Path -LiteralPath $bridgeGz -PathType Leaf)) {
-        throw "Bridge firmware not found. Run from the ota_bridge project folder or pass -BridgeFirmware."
+    if (-not (Test-Path -LiteralPath $stage1BridgePath -PathType Leaf)) {
+        throw "Bridge firmware not found at $stage1BridgePath. Build with 'pio run -e $pioEnv' or pass -BridgeFirmware."
+    }
+
+    $stage1BridgeLen = (Get-Item -LiteralPath $stage1BridgePath).Length
+    $maxStage1Len = if ($stage1Format -eq "gz") { [int]$chipCfg.maxBridgeGzBytes } else { [int]$chipCfg.maxBridgeRawBytes }
+    if ($stage1BridgeLen -gt $maxStage1Len) {
+        throw "$stage1BridgeName is too large for $Chip ($stage1BridgeLen B > $maxStage1Len B)!"
     }
 
     # 5. Resolve & validate Stage 2 target firmware
-    $interactiveMode = [string]::IsNullOrWhiteSpace($TargetSource)
-    $foundTarget = Resolve-TargetFirmwarePath $TargetSource $targetBin
+    $targetPath = Resolve-TargetFirmwarePath $TargetSource $targetsDir $Chip
+    $targetFileName = Split-Path -Leaf $targetPath
 
     if ($interactiveMode) {
         $pwPrompt = Read-Host "Stage 1 Wi-Fi password [Enter = '$SourcePassword']"
@@ -478,40 +661,38 @@ if (-not $ScanOnly) {
         }
     }
 
-    $existingTargetPath = if (Test-Path -LiteralPath $targetBin -PathType Leaf) {
-        (Resolve-Path -LiteralPath $targetBin).Path
-    } else {
-        ""
-    }
-    if ($foundTarget -ne $existingTargetPath) {
-        Copy-Item -LiteralPath $foundTarget -Destination $targetBin -Force
+    $binLen = (Get-Item -LiteralPath $targetPath).Length
+    if ($binLen -gt [int]$chipCfg.maxTargetBytes) {
+        throw "Target firmware '$targetFileName' is too large for $Chip OTA ($binLen B > $($chipCfg.maxTargetBytes) B)!"
     }
 
-    $gzLen  = (Get-Item -LiteralPath $bridgeGz).Length
-    $binLen = (Get-Item -LiteralPath $targetBin).Length
-    if ($gzLen -gt 280000) { throw "ota_bridge.bin.gz is too large ($gzLen bytes > 280000 bytes)!" }
-    if ($binLen -gt 700000) { throw "target_rx.bin is too large for ESP8285 OTA ($binLen bytes > 700000 bytes)!" }
-
-    $targetBytes = [IO.File]::ReadAllBytes($targetBin)
+    $targetBytes = [IO.File]::ReadAllBytes($targetPath)
     if ($targetBytes.Length -lt 4) {
-        throw "target_rx.bin is too small ($($targetBytes.Length) bytes) to be a valid ESP8266/ESP8285 image."
+        throw "Target firmware '$targetFileName' is too small ($($targetBytes.Length) B) to be a valid ESP image."
     }
     if ($targetBytes[0] -ne 0xE9) {
-        throw ("target_rx.bin has invalid ESP8266 magic byte: 0x{0:X2} (expected 0xE9). Pass a raw .bin, not a .gz." -f $targetBytes[0])
+        throw ("Target firmware '$targetFileName' has invalid ESP magic byte: 0x{0:X2} (expected 0xE9). Pass a raw .bin, not a .gz." -f $targetBytes[0])
     }
 
-    $flashModeNames = @{ 0 = "QIO"; 1 = "QOUT"; 2 = "DIO"; 3 = "DOUT" }
-    $fmByte = [int]$targetBytes[2]
-    $fmName = if ($flashModeNames.ContainsKey($fmByte)) { $flashModeNames[$fmByte] } else { "UNKNOWN" }
-    $targetMd5 = (Get-FileHash -LiteralPath $targetBin -Algorithm MD5).Hash.ToLower()
+    $fmByte = [byte]$targetBytes[2]
+    $fmName = Get-FlashModeName $fmByte
+    $targetMd5 = (Get-FileHash -LiteralPath $targetPath -Algorithm MD5).Hash.ToLower()
 
-    if ($fmByte -ne 3) {
-        $msg = ("target_rx.bin flash mode is 0x{0:X2} ({1}), not DOUT (0x03). Flashing a non-DOUT image onto an ESP8285 can brick it." -f $fmByte, $fmName)
+    if ([bool]$chipCfg.requireDout -and $fmByte -ne 3) {
+        $msg = ("Target '$targetFileName' flash mode is 0x{0:X2} ({1}), not DOUT (0x03). Flashing a non-DOUT image onto $Chip can brick it." -f $fmByte, $fmName)
         if (-not $ForceNonDout) {
             throw "$msg Recompile for DOUT, or re-run with -ForceNonDout if you are sure your hardware requires $fmName."
         }
         Write-Host "[WARN] $msg Proceeding due to -ForceNonDout." -ForegroundColor Red
     }
+
+    # Stage clean ASCII filenames in temp for curl.exe (avoids spaces/non-ASCII issues in any user filename)
+    New-Item -ItemType Directory -Path $curlStageDir -Force | Out-Null
+    $stagedBridge = Join-Path $curlStageDir $stage1BridgeName
+    if ($stage1BridgePath -ne $stagedBridge) {
+        Copy-Item -LiteralPath $stage1BridgePath -Destination $stagedBridge -Force
+    }
+    Copy-Item -LiteralPath $targetPath -Destination (Join-Path $curlStageDir "target_rx.bin") -Force
 }
 
 # Load already-flashed BSSIDs
@@ -531,8 +712,7 @@ function Test-BssidEligible([string]$bssid) {
         return $false
     }
     if ($failTracker.ContainsKey($bssid)) {
-        $entry = $failTracker[$bssid]
-        if ($entry.CooldownUntil -gt [DateTime]::UtcNow) {
+        if ($failTracker[$bssid].CooldownUntil -gt [DateTime]::UtcNow) {
             return $false
         }
     }
@@ -560,7 +740,8 @@ function Clear-BssidFailure([string]$bssid) {
 
 # 6. Wi-Fi & HTTP helpers
 function Ensure-WlanProfile([string]$ssid, [string]$pass) {
-    $xmlPath = Join-Path $WorkDir ("tmp_profile_{0}.xml" -f $PID)
+    # Keep transient netsh XML in system temp (avoids non-ASCII project path issues with netsh)
+    $xmlPath = Join-Path ([IO.Path]::GetTempPath()) ("ota_bridge_profile_{0}.xml" -f $PID)
     $eSsid = [Security.SecurityElement]::Escape($ssid)
     $ePass = [Security.SecurityElement]::Escape($pass)
 
@@ -722,249 +903,262 @@ $doneCount = 0
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  ESP8285 Wi-Fi OTA Conveyor (Ctrl+C to stop)" -ForegroundColor Cyan
-Write-Host "  WorkDir  : $WorkDir" -ForegroundColor Gray
+Write-Host "  Wi-Fi OTA Bridge Conveyor (Ctrl+C to stop)" -ForegroundColor Cyan
+Write-Host "  Chip     : $Chip ($($chipCfg.label))" -ForegroundColor Gray
+Write-Host "  LogsDir  : $LogsDir" -ForegroundColor Gray
 if ($Interface) {
     Write-Host "  Adapter  : $Interface" -ForegroundColor Gray
 }
 if ($ScanOnly) {
     Write-Host "  Mode     : SCAN ONLY (no connections or flashing)" -ForegroundColor Yellow
 } else {
-    Write-Host "  Bridge   : $bridgeGz ($gzLen B)" -ForegroundColor Gray
-    Write-Host "  Target   : $targetBin ($binLen B, mode=$fmName)" -ForegroundColor Gray
+    Write-Host "  Bridge   : $stage1BridgePath ($stage1BridgeLen B)" -ForegroundColor Gray
+    Write-Host "  Target   : $targetPath ($binLen B, mode=$fmName)" -ForegroundColor Gray
     Write-Host "  MD5      : $targetMd5" -ForegroundColor Gray
     Write-Host "  Pattern  : $SourcePattern" -ForegroundColor Gray
     Write-Host "  Skip DB  : $($doneBssids.Count) already flashed BSSIDs" -ForegroundColor Gray
 }
 Write-Host "==========================================================" -ForegroundColor Cyan
 
-while ($true) {
-    $nets = @(Get-VisibleNetworks)
+try {
+    while ($true) {
+        $nets = @(Get-VisibleNetworks)
 
-    if ($ScanOnly) {
-        $matches = @($nets | Where-Object {
-            ($_.SSID -match "^$([regex]::Escape($BridgePrefix))") -or
-            (($_.SSID -match $SourcePattern) -and ([string]::IsNullOrEmpty($IgnorePattern) -or ($_.SSID -notmatch $IgnorePattern)))
-        })
-        if ($matches.Count -gt 0) {
-            Write-Host ""
-            foreach ($m in $matches) {
-                $stageTag = if ($m.SSID -match "^$([regex]::Escape($BridgePrefix))") { "STAGE2" } else { "STAGE1" }
-                $skipTag  = if (-not $AllowReflash -and $doneBssids.Contains($m.BSSID)) { " [SKIPPED]" } else { "" }
-                Write-Host ("[{0}] SSID='{1}' BSSID={2} Signal={3}% Open={4}{5}" -f $stageTag, $m.SSID, $m.BSSID, $m.Signal, $m.IsOpen, $skipTag) -ForegroundColor Cyan
+        if ($ScanOnly) {
+            $matches = @($nets | Where-Object {
+                ($_.SSID -match "^$([regex]::Escape($BridgePrefix))") -or
+                (($_.SSID -match $SourcePattern) -and ([string]::IsNullOrEmpty($IgnorePattern) -or ($_.SSID -notmatch $IgnorePattern)))
+            })
+            if ($matches.Count -gt 0) {
+                Write-Host ""
+                foreach ($m in $matches) {
+                    $stageTag = if ($m.SSID -match "^$([regex]::Escape($BridgePrefix))") { "STAGE2" } else { "STAGE1" }
+                    $skipTag  = if (-not $AllowReflash -and $doneBssids.Contains($m.BSSID)) { " [SKIPPED]" } else { "" }
+                    Write-Host ("[{0}] SSID='{1}' BSSID={2} Signal={3}% Open={4}{5}" -f $stageTag, $m.SSID, $m.BSSID, $m.Signal, $m.IsOpen, $skipTag) -ForegroundColor Cyan
+                }
+            } else {
+                Write-Host -NoNewline "."
             }
-        } else {
-            Write-Host -NoNewline "."
+            Start-Sleep -Seconds 2
+            continue
         }
-        Start-Sleep -Seconds 2
-        continue
-    }
 
-    # STAGE 2 (priority): RX_OTA_BRIDGE* -> Final target firmware
-    $bridgeNet = $nets | Where-Object {
-        ($_.SSID -match "^$([regex]::Escape($BridgePrefix))") -and
-        (Test-BssidEligible $_.BSSID)
-    } | Select-Object -First 1
+        # STAGE 2 (priority): RX_OTA_BRIDGE* -> Final target firmware
+        $bridgeNet = $nets | Where-Object {
+            ($_.SSID -match "^$([regex]::Escape($BridgePrefix))") -and
+            (Test-BssidEligible $_.BSSID)
+        } | Select-Object -First 1
 
-    if ($bridgeNet) {
-        $bSsid  = $bridgeNet.SSID
-        $bBssid = $bridgeNet.BSSID
-        Write-Host "`n[STAGE 2] Found '$bSsid' ($bBssid, $($bridgeNet.Signal)%) -> connecting..." -ForegroundColor Yellow
+        if ($bridgeNet) {
+            $bSsid  = $bridgeNet.SSID
+            $bBssid = $bridgeNet.BSSID
+            Write-Host "`n[STAGE 2] Found '$bSsid' ($bBssid, $($bridgeNet.Signal)%) -> connecting..." -ForegroundColor Yellow
 
-        $uploadSucceeded = $false
-        $chipId = "unknown"
-
-        try {
-            $conn = Connect-Ssid $bSsid "" $Stage2Ip 20
-            if (-not $conn.Connected) {
-                Write-Host "[STAGE 2] Cannot reach ${Stage2Ip}:80 on '$bSsid' (move receiver closer), retrying..." -ForegroundColor Red
-                Register-BssidFailure $bBssid "connect timeout"
-                continue
-            }
-            if ($conn.ActualBssid) { $bBssid = $conn.ActualBssid }
-
-            # Pre-check bridge /info (chipId + free OTA space)
-            $infoCall = Invoke-Native -FilePath "curl.exe" -Arguments @(
-                "-sS", "--connect-timeout", "5", "--max-time", "8", "http://${Stage2Ip}/info"
-            )
-            if ($infoCall.ExitCode -ne 0) {
-                Write-Host "[STAGE 2] /info request failed: $($infoCall.Output.Trim())" -ForegroundColor Red
-                Register-BssidFailure $bBssid "/info failed"
-                continue
-            }
+            $uploadSucceeded = $false
+            $chipId = "unknown"
 
             try {
-                $info = $infoCall.Output | ConvertFrom-Json
-            } catch {
-                Write-Host "[STAGE 2] /info returned invalid JSON: $($infoCall.Output.Trim())" -ForegroundColor Red
-                Register-BssidFailure $bBssid "invalid /info JSON"
-                continue
-            }
-
-            $chipId = if ($info.chipId) { "$($info.chipId)" } else { "unknown" }
-            $availSpace = if ($null -ne $info.maxOtaSpace) { [int]$info.maxOtaSpace } else { [int]$info.freeSketchSpace }
-            Write-Host "[STAGE 2] Bridge ChipID=$chipId | AvailableOTA=$availSpace B | Need=$binLen B" -ForegroundColor Gray
-
-            if ($availSpace -lt $binLen) {
-                Write-Host "[STAGE 2] ABORT: Not enough free OTA space on ESP8285 ($availSpace B < $binLen B)!" -ForegroundColor Red
-                Register-BssidFailure $bBssid "insufficient OTA space"
-                continue
-            }
-
-            Write-Host "[STAGE 2] Uploading target_rx.bin ($binLen B, MD5=$targetMd5)..." -ForegroundColor Yellow
-            $curlArgs = @(
-                "-sS", "-w", "`nHTTP:%{http_code}",
-                "--connect-timeout", "10", "--max-time", "60",
-                "-H", "Expect:",
-                "-H", "X-FileSize: $binLen",
-                "-H", "X-MD5: $targetMd5"
-            )
-            if ($ForceNonDout) {
-                $curlArgs += @("-H", "X-Allow-Non-Dout: 1")
-            }
-            $curlArgs += @("-F", "firmware=@target_rx.bin", "http://${Stage2Ip}/update")
-
-            $upCall = Invoke-Native -FilePath "curl.exe" -Arguments $curlArgs -WorkingDirectory $WorkDir
-            Write-Host $upCall.Output.Trim()
-
-            $parsed = Parse-CurlResponse $upCall.Output
-            if ($upCall.ExitCode -eq 0 -and $parsed.HttpCode -eq 200 -and $parsed.Body -match "^OK$") {
-                $uploadSucceeded = $true
-            } else {
-                Write-Host "[STAGE 2] Upload/MD5 failed (curl=$($upCall.ExitCode), HTTP=$($parsed.HttpCode)) — bridge stays alive." -ForegroundColor Red
-                Register-BssidFailure $bBssid "stage2 upload failed"
-                try { [console]::Beep(400, 400) } catch {}
-            }
-        } finally {
-            Disconnect-Wlan
-            Remove-WlanProfile $bSsid
-        }
-
-        if ($uploadSucceeded) {
-            $kbSize = [math]::Round($binLen / 1024)
-            Write-Host "`n[WAIT] DO NOT UNPLUG POWER! eboot is writing ~${kbSize} KB to flash..." -ForegroundColor Red -BackgroundColor Black
-            for ($sec = $EbootWaitSec; $sec -gt 0; $sec--) {
-                Write-Host -NoNewline "`r[WAIT] Flash copy in progress... ${sec}s remaining (KEEP POWER ON!)   " -ForegroundColor Red
-                Start-Sleep -Seconds 1
-            }
-            Write-Host ""
-
-            # Verify bridge AP disappeared (confirms reboot out of bridge firmware)
-            $postNets = @(Get-VisibleNetworks)
-            $stillBridge = $postNets | Where-Object { $_.SSID -eq $bSsid -and $_.BSSID -eq $bBssid } | Select-Object -First 1
-            if ($stillBridge) {
-                Write-Host "[WARN] Bridge AP '$bSsid' ($bBssid) is still broadcasting after eboot wait! Not marking as flashed." -ForegroundColor Red
-                Register-BssidFailure $bBssid "bridge still present after flash"
-                try { [console]::Beep(400, 500) } catch {}
-                Start-Sleep -Seconds 2
-                continue
-            }
-
-            $doneCount++
-            Clear-BssidFailure $bBssid
-            $srcName = if ($stage1ByBssid.ContainsKey($bBssid)) { $stage1ByBssid[$bBssid] } else { "direct_bridge" }
-            $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-            "$stamp | #$doneCount | OK | bssid=$bBssid | chip=$chipId | src=$srcName | size=$binLen | md5=$targetMd5" | Add-Content -LiteralPath $logFile
-
-            if (-not $AllowReflash) {
-                [void]$doneBssids.Add($bBssid)
-                $bBssid | Add-Content -LiteralPath $bssidFile
-            }
-
-            Write-Host "[DONE #$doneCount] FLASHED & VERIFIED ($bBssid / $chipId)! Safe to unplug this receiver." -ForegroundColor Green
-            try { [console]::Beep(1000, 180); [console]::Beep(1500, 320) } catch {}
-            Start-Sleep -Seconds 2
-        } else {
-            Start-Sleep -Seconds 2
-        }
-        continue
-    }
-
-    # STAGE 1: Stock ExpressLRS / MILELRS -> ota_bridge.bin.gz
-    $srcNet = $nets | Where-Object {
-        ($_.SSID -match $SourcePattern) -and
-        ([string]::IsNullOrEmpty($IgnorePattern) -or ($_.SSID -notmatch $IgnorePattern)) -and
-        (Test-BssidEligible $_.BSSID)
-    } | Select-Object -First 1
-
-    if ($srcNet) {
-        $sSsid  = $srcNet.SSID
-        $sBssid = $srcNet.BSSID
-        $pass   = if ($srcNet.IsOpen) { "" } else { $SourcePassword }
-
-        Write-Host "`n[STAGE 1] Found '$sSsid' ($sBssid, $($srcNet.Signal)%, open=$($srcNet.IsOpen)) -> connecting..." -ForegroundColor Cyan
-        $stage1Ok = $false
-
-        try {
-            $conn = Connect-Ssid $sSsid $pass $Stage1Ip 20
-            if (-not $conn.Connected) {
-                Write-Host "[STAGE 1] Cannot reach ${Stage1Ip}:80 on '$sSsid', retrying..." -ForegroundColor Red
-                Register-BssidFailure $sBssid "stage1 connect timeout"
-                continue
-            }
-            if ($conn.ActualBssid) {
-                $sBssid = $conn.ActualBssid
-                if (-not (Test-BssidEligible $sBssid)) {
-                    Write-Host "[STAGE 1] Connected BSSID $sBssid is already flashed or on cooldown, skipping..." -ForegroundColor DarkYellow
+                $conn = Connect-Ssid $bSsid "" $Stage2Ip 20
+                if (-not $conn.Connected) {
+                    Write-Host "[STAGE 2] Cannot reach ${Stage2Ip}:80 on '$bSsid' (move receiver closer), retrying..." -ForegroundColor Red
+                    Register-BssidFailure $bBssid "connect timeout"
                     continue
                 }
-            }
-            $stage1ByBssid[$sBssid] = $sSsid
+                if ($conn.ActualBssid) { $bBssid = $conn.ActualBssid }
 
-            Write-Host "[STAGE 1] Uploading ota_bridge.bin.gz ($gzLen B) to $sBssid..." -ForegroundColor Cyan
-            $upCall = Invoke-Native -FilePath "curl.exe" -Arguments @(
-                "-sS", "-w", "`nHTTP:%{http_code}",
-                "--connect-timeout", "10", "--max-time", "60",
-                "-H", "Expect:",
-                "-H", "X-FileSize: $gzLen",
-                "-F", "upload=@ota_bridge.bin.gz",
-                "http://${Stage1Ip}/update"
-            ) -WorkingDirectory $WorkDir
-            Write-Host $upCall.Output.Trim()
-
-            $parsed = Parse-CurlResponse $upCall.Output
-            $jsonStatus = ""
-            try {
-                $j = $parsed.Body | ConvertFrom-Json -ErrorAction Stop
-                if ($j.status) { $jsonStatus = "$($j.status)".ToLower() }
-            } catch {}
-
-            $isMismatch = ($jsonStatus -eq "mismatch") -or ($parsed.Body -match "mismatch")
-            $isError    = ($jsonStatus -eq "error") -or ($jsonStatus -eq "fail")
-
-            if ($upCall.ExitCode -eq 0 -and $parsed.HttpCode -eq 200 -and $isMismatch) {
-                Write-Host "[STAGE 1] Target mismatch -> confirming /forceupdate..." -ForegroundColor Yellow
-                $forceCall = Invoke-Native -FilePath "curl.exe" -Arguments @(
-                    "-sS", "-w", "`nHTTP:%{http_code}",
-                    "--connect-timeout", "10", "--max-time", "25",
-                    "-H", "Expect:",
-                    "-d", "action=confirm",
-                    "http://${Stage1Ip}/forceupdate"
+                # Pre-check bridge /info (chip match + chipId + free OTA space)
+                $infoCall = Invoke-Native -FilePath "curl.exe" -Arguments @(
+                    "-sS", "--connect-timeout", "5", "--max-time", "8", "http://${Stage2Ip}/info"
                 )
-                Write-Host $forceCall.Output.Trim()
-                $forceParsed = Parse-CurlResponse $forceCall.Output
-                $stage1Ok = ($forceCall.ExitCode -eq 0 -and $forceParsed.HttpCode -eq 200)
-            } elseif ($upCall.ExitCode -eq 0 -and $parsed.HttpCode -eq 200 -and (-not $isError)) {
-                $stage1Ok = $true
+                if ($infoCall.ExitCode -ne 0) {
+                    Write-Host "[STAGE 2] /info request failed: $($infoCall.Output.Trim())" -ForegroundColor Red
+                    Register-BssidFailure $bBssid "/info failed"
+                    continue
+                }
+
+                try {
+                    $info = $infoCall.Output | ConvertFrom-Json
+                } catch {
+                    Write-Host "[STAGE 2] /info returned invalid JSON: $($infoCall.Output.Trim())" -ForegroundColor Red
+                    Register-BssidFailure $bBssid "invalid /info JSON"
+                    continue
+                }
+
+                if ($info.chip -and ($info.chip -ine $Chip)) {
+                    Write-Host "[STAGE 2] ABORT: Bridge reports chip '$($info.chip)', but conveyor is configured for '$Chip'!" -ForegroundColor Red
+                    Register-BssidFailure $bBssid "chip mismatch ($($info.chip) != $Chip)"
+                    continue
+                }
+
+                $chipId = if ($info.chipId) { "$($info.chipId)" } else { "unknown" }
+                $availSpace = if ($null -ne $info.maxOtaSpace) { [int]$info.maxOtaSpace } else { [int]$info.freeSketchSpace }
+                Write-Host "[STAGE 2] Bridge Chip=$($info.chip) ID=$chipId | AvailableOTA=$availSpace B | Need=$binLen B" -ForegroundColor Gray
+
+                if ($availSpace -lt $binLen) {
+                    Write-Host "[STAGE 2] ABORT: Not enough free OTA space ($availSpace B < $binLen B)!" -ForegroundColor Red
+                    Register-BssidFailure $bBssid "insufficient OTA space"
+                    continue
+                }
+
+                Write-Host "[STAGE 2] Uploading $targetFileName ($binLen B, MD5=$targetMd5)..." -ForegroundColor Yellow
+                $curlArgs = @(
+                    "-sS", "-w", "`nHTTP:%{http_code}",
+                    "--connect-timeout", "10", "--max-time", "60",
+                    "-H", "Expect:",
+                    "-H", "X-FileSize: $binLen",
+                    "-H", "X-MD5: $targetMd5"
+                )
+                if ($ForceNonDout) {
+                    $curlArgs += @("-H", "X-Allow-Non-Dout: 1")
+                }
+                $curlArgs += @("-F", "firmware=@target_rx.bin", "http://${Stage2Ip}/update")
+
+                $upCall = Invoke-Native -FilePath "curl.exe" -Arguments $curlArgs -WorkingDirectory $curlStageDir
+                Write-Host $upCall.Output.Trim()
+
+                $parsed = Parse-CurlResponse $upCall.Output
+                if ($upCall.ExitCode -eq 0 -and $parsed.HttpCode -eq 200 -and $parsed.Body -match "^OK$") {
+                    $uploadSucceeded = $true
+                } else {
+                    Write-Host "[STAGE 2] Upload/MD5 failed (curl=$($upCall.ExitCode), HTTP=$($parsed.HttpCode)) — bridge stays alive." -ForegroundColor Red
+                    Register-BssidFailure $bBssid "stage2 upload failed"
+                    try { [console]::Beep(400, 400) } catch {}
+                }
+            } finally {
+                Disconnect-Wlan
+                Remove-WlanProfile $bSsid
             }
-        } finally {
-            Disconnect-Wlan
-            Remove-WlanProfile $sSsid
+
+            if ($uploadSucceeded) {
+                $kbSize = [math]::Round($binLen / 1024)
+                Write-Host "`n[WAIT] DO NOT UNPLUG POWER! Flashing ~${kbSize} KB..." -ForegroundColor Red -BackgroundColor Black
+                for ($sec = $EbootWaitSec; $sec -gt 0; $sec--) {
+                    Write-Host -NoNewline "`r[WAIT] Flash copy in progress... ${sec}s remaining (KEEP POWER ON!)   " -ForegroundColor Red
+                    Start-Sleep -Seconds 1
+                }
+                Write-Host ""
+
+                # Verify bridge AP disappeared (confirms reboot out of bridge firmware)
+                $postNets = @(Get-VisibleNetworks)
+                $stillBridge = $postNets | Where-Object { $_.SSID -eq $bSsid -and $_.BSSID -eq $bBssid } | Select-Object -First 1
+                if ($stillBridge) {
+                    Write-Host "[WARN] Bridge AP '$bSsid' ($bBssid) is still broadcasting after wait! Not marking as flashed." -ForegroundColor Red
+                    Register-BssidFailure $bBssid "bridge still present after flash"
+                    try { [console]::Beep(400, 500) } catch {}
+                    Start-Sleep -Seconds 2
+                    continue
+                }
+
+                $doneCount++
+                Clear-BssidFailure $bBssid
+                $srcName = if ($stage1ByBssid.ContainsKey($bBssid)) { $stage1ByBssid[$bBssid] } else { "direct_bridge" }
+                $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+                "$stamp | #$doneCount | OK | chip=$Chip | bssid=$bBssid | id=$chipId | src=$srcName | target=$targetFileName | size=$binLen | md5=$targetMd5" | Add-Content -LiteralPath $logFile
+
+                if (-not $AllowReflash) {
+                    [void]$doneBssids.Add($bBssid)
+                    $bBssid | Add-Content -LiteralPath $bssidFile
+                }
+
+                Write-Host "[DONE #$doneCount] FLASHED & VERIFIED ($Chip / $bBssid / $chipId)! Safe to unplug this receiver." -ForegroundColor Green
+                try { [console]::Beep(1000, 180); [console]::Beep(1500, 320) } catch {}
+                Start-Sleep -Seconds 2
+            } else {
+                Start-Sleep -Seconds 2
+            }
+            continue
         }
 
-        if ($stage1Ok) {
-            Clear-BssidFailure $sBssid
-            Write-Host "[STAGE 1] OK! Waiting ${Stage1WaitSec}s for eboot -> ${BridgePrefix}_XXXXXX (KEEP POWER ON)..." -ForegroundColor Cyan
-            Start-Sleep -Seconds $Stage1WaitSec
-        } else {
-            Write-Host "[STAGE 1] Failed for $sBssid, retrying..." -ForegroundColor Red
-            Register-BssidFailure $sBssid "stage1 upload failed"
-            try { [console]::Beep(400, 350) } catch {}
-            Start-Sleep -Seconds 2
+        # STAGE 1: Stock ExpressLRS / MILELRS -> bridge firmware
+        $srcNet = $nets | Where-Object {
+            ($_.SSID -match $SourcePattern) -and
+            ([string]::IsNullOrEmpty($IgnorePattern) -or ($_.SSID -notmatch $IgnorePattern)) -and
+            (Test-BssidEligible $_.BSSID)
+        } | Select-Object -First 1
+
+        if ($srcNet) {
+            $sSsid  = $srcNet.SSID
+            $sBssid = $srcNet.BSSID
+            $pass   = if ($srcNet.IsOpen) { "" } else { $SourcePassword }
+
+            Write-Host "`n[STAGE 1] Found '$sSsid' ($sBssid, $($srcNet.Signal)%, open=$($srcNet.IsOpen)) -> connecting..." -ForegroundColor Cyan
+            $stage1Ok = $false
+
+            try {
+                $conn = Connect-Ssid $sSsid $pass $Stage1Ip 20
+                if (-not $conn.Connected) {
+                    Write-Host "[STAGE 1] Cannot reach ${Stage1Ip}:80 on '$sSsid', retrying..." -ForegroundColor Red
+                    Register-BssidFailure $sBssid "stage1 connect timeout"
+                    continue
+                }
+                if ($conn.ActualBssid) {
+                    $sBssid = $conn.ActualBssid
+                    if (-not (Test-BssidEligible $sBssid)) {
+                        Write-Host "[STAGE 1] Connected BSSID $sBssid is already flashed or on cooldown, skipping..." -ForegroundColor DarkYellow
+                        continue
+                    }
+                }
+                $stage1ByBssid[$sBssid] = $sSsid
+
+                Write-Host "[STAGE 1] Uploading $stage1BridgeName ($stage1BridgeLen B) to $sBssid..." -ForegroundColor Cyan
+                $upCall = Invoke-Native -FilePath "curl.exe" -Arguments @(
+                    "-sS", "-w", "`nHTTP:%{http_code}",
+                    "--connect-timeout", "10", "--max-time", "60",
+                    "-H", "Expect:",
+                    "-H", "X-FileSize: $stage1BridgeLen",
+                    "-F", "upload=@$stage1BridgeName",
+                    "http://${Stage1Ip}/update"
+                ) -WorkingDirectory $curlStageDir
+                Write-Host $upCall.Output.Trim()
+
+                $parsed = Parse-CurlResponse $upCall.Output
+                $jsonStatus = ""
+                try {
+                    $j = $parsed.Body | ConvertFrom-Json -ErrorAction Stop
+                    if ($j.status) { $jsonStatus = "$($j.status)".ToLower() }
+                } catch {}
+
+                $isMismatch = ($jsonStatus -eq "mismatch") -or ($parsed.Body -match "mismatch")
+                $isError    = ($jsonStatus -eq "error") -or ($jsonStatus -eq "fail")
+
+                if ($upCall.ExitCode -eq 0 -and $parsed.HttpCode -eq 200 -and $isMismatch) {
+                    Write-Host "[STAGE 1] Target mismatch -> confirming /forceupdate..." -ForegroundColor Yellow
+                    $forceCall = Invoke-Native -FilePath "curl.exe" -Arguments @(
+                        "-sS", "-w", "`nHTTP:%{http_code}",
+                        "--connect-timeout", "10", "--max-time", "25",
+                        "-H", "Expect:",
+                        "-d", "action=confirm",
+                        "http://${Stage1Ip}/forceupdate"
+                    )
+                    Write-Host $forceCall.Output.Trim()
+                    $forceParsed = Parse-CurlResponse $forceCall.Output
+                    $stage1Ok = ($forceCall.ExitCode -eq 0 -and $forceParsed.HttpCode -eq 200)
+                } elseif ($upCall.ExitCode -eq 0 -and $parsed.HttpCode -eq 200 -and (-not $isError)) {
+                    $stage1Ok = $true
+                }
+            } finally {
+                Disconnect-Wlan
+                Remove-WlanProfile $sSsid
+            }
+
+            if ($stage1Ok) {
+                Clear-BssidFailure $sBssid
+                Write-Host "[STAGE 1] OK! Waiting ${Stage1WaitSec}s for reboot -> ${BridgePrefix}_XXXXXX (KEEP POWER ON)..." -ForegroundColor Cyan
+                Start-Sleep -Seconds $Stage1WaitSec
+            } else {
+                Write-Host "[STAGE 1] Failed for $sBssid, retrying..." -ForegroundColor Red
+                Register-BssidFailure $sBssid "stage1 upload failed"
+                try { [console]::Beep(400, 350) } catch {}
+                Start-Sleep -Seconds 2
+            }
+            continue
         }
-        continue
+
+        Write-Host -NoNewline "."
+        Start-Sleep -Seconds 1
     }
-
-    Write-Host -NoNewline "."
-    Start-Sleep -Seconds 1
+} finally {
+    if ($curlStageDir -and (Test-Path -LiteralPath $curlStageDir)) {
+        Remove-Item -LiteralPath $curlStageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

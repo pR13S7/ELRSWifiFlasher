@@ -1,9 +1,6 @@
-#include <Arduino.h>
-#include <ESP8266WiFi.h>
-#include <ESP8266WebServer.h>
-#include <Updater.h>
+#include "board_config.h"
 
-ESP8266WebServer server(80);
+BridgeWebServer server(80);
 
 static bool shouldReboot = false;
 static uint32_t rebootAt = 0;
@@ -40,28 +37,18 @@ static bool parsePositiveSize(const String& s, size_t& out) {
     return true;
 }
 
-static size_t getMaxOtaSpace() {
-    size_t freeSpace = ESP.getFreeSketchSpace();
-    return (freeSpace > 0x1000) ? ((freeSpace - 0x1000) & 0xFFFFF000) : 0;
-}
-
-static void abortUpdateIfRunning() {
-    if (Update.isRunning()) {
-        Update.end(false);
-    }
-}
-
 static void handleInfo() {
-    char buf[220];
+    char buf[260];
     snprintf(
         buf, sizeof(buf),
-        "{\"chipId\":\"%06X\",\"mac\":\"%s\",\"sketchSize\":%u,\"freeSketchSpace\":%u,\"maxOtaSpace\":%u,\"flashSize\":%u}",
-        ESP.getChipId(),
+        "{\"chip\":\"%s\",\"chipId\":\"%06X\",\"mac\":\"%s\",\"sketchSize\":%u,\"freeSketchSpace\":%u,\"maxOtaSpace\":%u,\"flashSize\":%u}",
+        bridgeChipName(),
+        (unsigned)bridgeGetChipId(),
         WiFi.softAPmacAddress().c_str(),
-        ESP.getSketchSize(),
-        ESP.getFreeSketchSpace(),
-        (unsigned)getMaxOtaSpace(),
-        ESP.getFlashChipRealSize()
+        (unsigned)bridgeGetSketchSize(),
+        (unsigned)bridgeGetFreeSketchSpace(),
+        (unsigned)bridgeGetMaxOtaSpace(),
+        (unsigned)bridgeGetFlashSize()
     );
     server.sendHeader("Connection", "close");
     server.send(200, "application/json", buf);
@@ -73,7 +60,7 @@ static void handleUpdateFinish() {
 
     String errMsg = uploadErr;
     if (!ok && errMsg.length() == 0) {
-        errMsg = Update.hasError() ? Update.getErrorString() : String("No firmware uploaded");
+        errMsg = Update.hasError() ? bridgeGetUpdateError() : String("No firmware uploaded");
     }
 
     uploadStarted = false;
@@ -85,14 +72,14 @@ static void handleUpdateFinish() {
         shouldReboot = true;
         rebootAt = millis() + 800;
     } else {
-        abortUpdateIfRunning();
+        bridgeAbortUpdate();
         server.send(400, "text/plain", "ERR: " + errMsg);
     }
 }
 
 static bool beginUpdateFromHeader() {
     bool isRawEsp = (headerBuf[0] == 0xE9);
-    bool isGzip = (headerBuf[0] == 0x1F && headerBuf[1] == 0x8B);
+    bool isGzip = bridgeSupportsGzip() && (headerBuf[0] == 0x1F && headerBuf[1] == 0x8B);
 
     if (!isRawEsp && !isGzip) {
         uploadErr = "Invalid firmware header";
@@ -100,13 +87,13 @@ static bool beginUpdateFromHeader() {
     }
 
     // ESP8285 internal 1 MB flash requires DOUT mode (header byte 2 == 0x03).
-    if (isRawEsp && headerBuf[2] != 0x03 && !allowNonDout) {
+    if (bridgeRequireDout() && isRawEsp && headerBuf[2] != 0x03 && !allowNonDout) {
         uploadErr = "Non-DOUT flash mode rejected";
         return false;
     }
 
     isGzipUpload = isGzip;
-    size_t maxSketchSpace = getMaxOtaSpace();
+    size_t maxSketchSpace = bridgeGetMaxOtaSpace();
     size_t updateSize = (!isGzipUpload && expectedSize > 0) ? expectedSize : maxSketchSpace;
 
     if (updateSize == 0 || updateSize > maxSketchSpace) {
@@ -115,7 +102,7 @@ static bool beginUpdateFromHeader() {
     }
 
     if (!Update.begin(updateSize, U_FLASH)) {
-        uploadErr = Update.getErrorString();
+        uploadErr = bridgeGetUpdateError();
         return false;
     }
 
@@ -123,14 +110,14 @@ static bool beginUpdateFromHeader() {
     if (expectedMd5.length() > 0) {
         if (!Update.setMD5(expectedMd5.c_str())) {
             uploadErr = "Invalid X-MD5 header";
-            abortUpdateIfRunning();
+            bridgeAbortUpdate();
             return false;
         }
     }
 
     if (Update.write(headerBuf, headerLen) != headerLen) {
-        uploadErr = Update.getErrorString();
-        abortUpdateIfRunning();
+        uploadErr = bridgeGetUpdateError();
+        bridgeAbortUpdate();
         return false;
     }
 
@@ -157,7 +144,7 @@ static void handleUpdateUpload() {
             return;
         }
 
-        abortUpdateIfRunning();
+        bridgeAbortUpdate();
 
         if (server.hasHeader("X-FileSize")) {
             if (!parsePositiveSize(server.header("X-FileSize"), expectedSize)) {
@@ -203,47 +190,43 @@ static void handleUpdateUpload() {
         size_t remaining = upload.currentSize - offset;
         if (remaining > 0) {
             if (Update.write(upload.buf + offset, remaining) != remaining) {
-                uploadErr = Update.getErrorString();
-                abortUpdateIfRunning();
+                uploadErr = bridgeGetUpdateError();
+                bridgeAbortUpdate();
             }
         }
     } else if (upload.status == UPLOAD_FILE_END) {
         if (uploadErr.length() > 0) {
-            abortUpdateIfRunning();
+            bridgeAbortUpdate();
             return;
         }
         if (!headerChecked) {
             uploadErr = "Firmware image too small";
-            abortUpdateIfRunning();
+            bridgeAbortUpdate();
             return;
         }
         if (expectedSize > 0 && upload.totalSize != expectedSize) {
             uploadErr = "Uploaded size mismatch";
-            abortUpdateIfRunning();
+            bridgeAbortUpdate();
             return;
         }
         if (!Update.end(true)) {
-            uploadErr = Update.getErrorString();
+            uploadErr = bridgeGetUpdateError();
             return;
         }
         uploadCompleted = true;
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
         uploadErr = "Upload aborted";
-        abortUpdateIfRunning();
+        bridgeAbortUpdate();
     }
 }
 
 void setup() {
-    WiFi.persistent(false);
-    WiFi.mode(WIFI_AP);
-    WiFi.setSleepMode(WIFI_NONE_SLEEP);
-    WiFi.setOutputPower(20.5f);
-
     char ssid[32];
-    snprintf(ssid, sizeof(ssid), "RX_OTA_BRIDGE_%06X", ESP.getChipId());
-    WiFi.softAP(ssid);
+    snprintf(ssid, sizeof(ssid), "RX_OTA_BRIDGE_%06X", (unsigned)bridgeGetChipId());
+    bridgeStartWifiAp(ssid);
 
-    server.collectHeaders("X-MD5", "X-FileSize", "X-Allow-Non-Dout");
+    const char* headerKeys[] = { "X-MD5", "X-FileSize", "X-Allow-Non-Dout" };
+    server.collectHeaders(headerKeys, sizeof(headerKeys) / sizeof(headerKeys[0]));
 
     server.on("/info", HTTP_GET, handleInfo);
     server.on("/update", HTTP_POST, handleUpdateFinish, handleUpdateUpload);

@@ -1,94 +1,123 @@
-# ELRS Wi-Fi OTA Bridge & Conveyor
+# Wi-Fi OTA Bridge & Conveyor (ESP8285 / ESP32)
 
-An ESP8285 OTA bridge firmware and Windows PowerShell conveyor for batch-flashing ExpressLRS / MILELRS (and compatible ESP8285) receivers over Wi-Fi.
+A multi-chip Wi-Fi OTA bridge firmware and Windows PowerShell conveyor for batch-flashing ExpressLRS / MILELRS (and compatible ESP-based) receivers over Wi-Fi.
 
-Flashing runs in two stages so large receiver images fit comfortably inside an ESP8285's 1 MB internal flash:
+Flashing runs in two stages:
 
-1. **Stage 1 (Install Bridge):** Detects a receiver's Wi-Fi AP, uploads the compact `ota_bridge.bin.gz` image, and waits for it to reboot into `RX_OTA_BRIDGE_<chip-id>`.
-2. **Stage 2 (Install Target Firmware):** Connects to the bridge AP, verifies available OTA space via `/info`, uploads the target `.bin` with size and MD5 verification, waits for eboot to copy the image, and confirms the bridge AP is gone before marking the receiver done.
+1. **Stage 1 (Install Bridge):** Detects a receiver's Wi-Fi AP, uploads the compact bridge firmware for the selected chip, and waits for it to reboot into `RX_OTA_BRIDGE_<chip-id>`.
+2. **Stage 2 (Install Target Firmware):** Connects to the bridge AP, verifies chip match and available OTA space via `/info`, uploads the target `.bin` with size and MD5 verification, waits for the flash copy, and confirms the bridge AP is gone before marking the receiver done.
 
-## How It Works
+## Project Structure
 
-### Bridge Firmware (`src/main.cpp`)
-
-Built for `esp8285` with `eagle.flash.1m.ld` (1 MB flash, DOUT mode, no filesystem). When booted, it opens an access point named:
+Built bridge binaries, target firmwares, and logs are all kept inside this project directory, organized by chip:
 
 ```text
-RX_OTA_BRIDGE_<6-hex-chip-id>
+ota_bridge/
+├── platformio.ini              # Shared settings + per-chip PlatformIO environments
+├── chips.json                  # Per-chip limits, flash-mode rules, and timing profiles
+├── auto_conv.ps1               # Windows Wi-Fi discovery and two-stage flashing conveyor
+├── scripts/
+│   └── export_firmware.py      # PlatformIO post-build hook -> firmware/<chip>/bridge/
+├── src/
+│   ├── board_config.h          # Chip-specific Wi-Fi, OTA, and chip-ID helpers
+│   └── main.cpp                # Shared HTTP OTA bridge server
+├── firmware/
+│   ├── esp8285/
+│   │   ├── bridge/             # Auto-exported ota_bridge.bin & ota_bridge.bin.gz
+│   │   └── targets/            # Place target ESP8285 .bin images here
+│   ├── esp32/
+│   │   ├── bridge/
+│   │   └── targets/
+│   ├── esp32c3/
+│   │   ├── bridge/
+│   │   └── targets/
+│   └── esp32s3/
+│       ├── bridge/
+│       └── targets/
+└── logs/
+    └── <chip>/                 # flashed_log.txt & flashed_bssids.txt (auto-created)
 ```
 
-HTTP endpoints (default IP `192.168.4.1`):
+> Built binaries under `firmware/*/bridge/`, user firmwares under `firmware/*/targets/`, and `logs/` are gitignored by default. Copying the project folder with prebuilt `firmware/<chip>/bridge/` files allows running on bench laptops without PlatformIO installed.
 
-- `GET /info` — returns JSON with `chipId`, `mac`, `sketchSize`, `freeSketchSpace`, `maxOtaSpace`, and `flashSize`.
-- `POST /update` — accepts a multipart upload of either a raw ESP8266/ESP8285 image (`0xE9`) or a gzip-compressed image (`0x1F 0x8B`).
-  - `X-FileSize` *(optional)* — expected HTTP upload byte length (validated strictly when provided).
-  - `X-MD5` *(optional)* — 32-character hex MD5 hash verified by ESP8266 `Updater` (for gzip uploads, this matches the decompressed image).
-  - `X-Allow-Non-Dout` *(optional)* — set to `1` to bypass the ESP8285 DOUT (`0x03`) flash-mode safety check on raw `.bin` images.
+## Supported Chips
 
-If validation passes, the bridge responds `200 OK` and reboots after a short delay so `eboot` copies the staged firmware into place.
+| Chip (`-Chip`) | PlatformIO Env | Flash / Mode Notes | Stage 1 Format |
+| --- | --- | --- | --- |
+| `esp8285` *(default)* | `esp8285` | 1 MB internal flash, **DOUT (`0x03`) required** | `ota_bridge.bin.gz` |
+| `esp32` | `esp32` | 4 MB flash (`min_spiffs.csv`, ~1.9 MB OTA slot) | `ota_bridge.bin` |
+| `esp32c3` | `esp32c3` | 4 MB flash, RISC-V (`min_spiffs.csv`) | `ota_bridge.bin` |
+| `esp32s3` | `esp32s3` | 4 MB+ flash (`min_spiffs.csv`) | `ota_bridge.bin` |
 
-### Conveyor Script (`auto_conv.ps1`)
+### Building Bridge Firmware
 
-- Automatically builds and compresses `src/main.cpp` via PlatformIO when run inside this repository (or accepts a prebuilt bridge binary via `-BridgeFirmware`).
-- Prompts interactively for the target `.bin` path (supports pasting/drag-and-drop paths, a Windows file picker, or reusing the previously cached binary), Wi-Fi adapter (if multiple adapters exist), and Stage 1 password when invoked without `-TargetSource`.
-- Uses Windows `wlanapi.dll` for live scans, locale-independent open/secured detection, and verifying the active SSID/BSSID before uploading.
-- Handles Stage 1 target-mismatch responses automatically by posting `action=confirm` to `/forceupdate`.
-- Tracks per-BSSID consecutive failures and applies a temporary cooldown so a single unreachable receiver cannot stall the batch.
+Default build (`esp8285`):
+
+```powershell
+pio run
+```
+
+Build for another chip (exports automatically into `firmware/<chip>/bridge/`):
+
+```powershell
+pio run -e esp32c3
+pio run -e esp32
+pio run -e esp32s3
+```
+
+`auto_conv.ps1` also auto-builds the selected chip's bridge whenever `platformio.ini`, `chips.json`, `scripts/export_firmware.py`, or `src/` changes.
+
+### Adding a New Chip / Board
+
+1. Add a new `[env:<name>]` block in `platformio.ini` (setting `-DBRIDGE_CHIP_NAME=\"<name>\"` and `-DBRIDGE_REQUIRE_DOUT=0|1`).
+2. Add a matching entry under `chips` in `chips.json` with its size limits, Stage 1 format (`gz` or `bin`), and wait timings.
+3. Run `pio run -e <name>` — `scripts/export_firmware.py` creates `firmware/<name>/bridge/` and `firmware/<name>/targets/` automatically.
+
+## Bridge HTTP API (`src/main.cpp`)
+
+When booted, the bridge opens an access point named `RX_OTA_BRIDGE_<6-hex-chip-id>` (default IP `192.168.4.1`):
+
+- `GET /info` — returns JSON with `chip`, `chipId`, `mac`, `sketchSize`, `freeSketchSpace`, `maxOtaSpace`, and `flashSize`.
+- `POST /update` — accepts a multipart upload of a raw ESP image (`0xE9`) or, on ESP8266/ESP8285, a gzip-compressed image (`0x1F 0x8B`).
+  - `X-FileSize` *(optional)* — expected HTTP upload size in bytes.
+  - `X-MD5` *(optional)* — 32-character hex MD5 verified by `Updater` (decompressed image MD5 for gzip).
+  - `X-Allow-Non-Dout` *(optional)* — set to `1` to bypass the ESP8285 DOUT (`0x03`) check on raw `.bin` uploads.
 
 ## Requirements
 
 - Windows 10/11 with Wi-Fi support (`netsh.exe` and `curl.exe`, both built in)
 - PowerShell 5.1+
-- [PlatformIO](https://platformio.org/) CLI (`pio`) to build the bridge automatically — or a prebuilt bridge `.bin`/`.bin.gz` passed via `-BridgeFirmware`
-- Target firmware `.bin` compiled for your exact ESP8285 receiver hardware
-
-## Repository Layout
-
-| Path | Purpose |
-| --- | --- |
-| `src/main.cpp` | ESP8285 bridge firmware and HTTP OTA server |
-| `platformio.ini` | Pinned PlatformIO configuration (`espressif8266@4.2.1`, `esp8285`, `dout`, `1m`) |
-| `auto_conv.ps1` | Windows Wi-Fi discovery and two-stage flashing conveyor |
-
-Runtime files (cached binaries and logs) are stored in `%LOCALAPPDATA%\ota_bridge` by default (override with `-WorkDir`):
-
-- `ota_bridge.bin.gz` — compressed bridge firmware
-- `target_rx.bin` — copy of the selected target receiver firmware
-- `flashed_log.txt` — timestamped log of verified Stage 2 flashes
-- `flashed_bssids.txt` — BSSIDs skipped on subsequent runs (unless `-AllowReflash` is used)
-
-## Target Firmware Requirements
-
-The Stage 2 target firmware must:
-
-- Be a raw ESP8266/ESP8285 `.bin` (not `.gz`)
-- Start with magic byte `0xE9`
-- Fit within available OTA space (`<= 700 KB` script guard, plus live `/info` space check on the bridge)
-- Use DOUT flash mode (header byte 2 = `0x03`) for ESP8285 hardware — both the script and bridge reject non-DOUT images unless `-ForceNonDout` is explicitly passed
+- [PlatformIO](https://platformio.org/) CLI (`pio`) to build bridge firmware automatically — or prebuilt bridge files inside `firmware/<chip>/bridge/` (or passed via `-BridgeFirmware`)
+- Target firmware `.bin` compiled for the selected chip/receiver hardware
 
 ## Usage
 
 ### Interactive Mode
 
-Run without `-TargetSource` to be prompted for the target `.bin` path (and adapter/password if needed):
+Drop one or more target `.bin` files into `firmware/<chip>/targets/` (or pick any path on disk), then run:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
 .\auto_conv.ps1
 ```
 
-### Non-Interactive / CLI Mode
+The script guides you through:
 
-Pass `-TargetSource` (and any optional parameters) to start immediately without prompts:
+1. Selecting the chip (`esp8285`, `esp32`, `esp32c3`, `esp32s3`, default `esp8285`)
+2. Selecting a Wi-Fi adapter (only shown if multiple Wi-Fi adapters are detected)
+3. Picking a `.bin` from `firmware/<chip>/targets/`, pasting/dragging any path, or pressing `B` to browse
+4. Confirming the Stage 1 Wi-Fi password (`Enter` keeps default `expresslrs`)
+
+### Non-Interactive / CLI Mode
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
-.\auto_conv.ps1 -TargetSource ".\path\to\receiver_firmware.bin"
+.\auto_conv.ps1 -Chip esp8285 -TargetSource ".\firmware\esp8285\targets\my_rx.bin"
 ```
 
 ### Dry-Run Scan Mode
 
-Verify Wi-Fi detection and SSID regex filters without connecting or flashing:
+Verify Wi-Fi detection and SSID filters without connecting or flashing:
 
 ```powershell
 .\auto_conv.ps1 -ScanOnly -SourcePattern "^(ExpressLRS|MILELRS)"
@@ -100,38 +129,29 @@ Stop the conveyor at any time with `Ctrl+C`.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
+| `-Chip` | *(prompted / `esp8285`)* | Chip profile name from `chips.json` |
 | `-TargetSource` | *(prompted)* | Path to the Stage 2 target `.bin` firmware |
 | `-BridgeFirmware` | *(auto-built)* | Optional path to a prebuilt bridge `.bin` or `.bin.gz` |
-| `-SourcePattern` | `^(ExpressLRS\|MILELRS)` | Regex matching Stage 1 receiver SSIDs |
+| `-SourcePattern` | From `chips.json` | Regex matching Stage 1 receiver SSIDs |
 | `-IgnorePattern` | *(empty)* | Regex excluding matching Stage 1 SSIDs |
-| `-SourcePassword` | `expresslrs` | Wi-Fi password for password-protected Stage 1 networks |
+| `-SourcePassword` | `expresslrs` | Wi-Fi password for protected Stage 1 networks |
 | `-BridgePrefix` | `RX_OTA_BRIDGE` | SSID prefix for Stage 2 bridge networks |
 | `-Stage1Ip` | `10.0.0.1` | HTTP IP address of Stage 1 receivers |
 | `-Stage2Ip` | `192.168.4.1` | HTTP IP address of the Stage 2 bridge |
-| `-Interface` | *(auto/prompted)* | Windows Wi-Fi adapter name (useful when using a USB Wi-Fi dongle) |
-| `-WorkDir` | `%LOCALAPPDATA%\ota_bridge` | Working directory for cached binaries and logs |
-| `-EbootWaitSec` | `18` | Seconds to wait for Stage 2 `eboot` flash copy |
-| `-Stage1WaitSec` | `9` | Seconds to wait for Stage 1 reboot into the bridge |
+| `-Interface` | *(auto/prompted)* | Windows Wi-Fi adapter name (useful for USB Wi-Fi dongles) |
+| `-LogsDir` | `.\logs\<chip>` | Directory for `flashed_log.txt` and `flashed_bssids.txt` |
+| `-EbootWaitSec` | From `chips.json` | Seconds to wait for Stage 2 flash copy |
+| `-Stage1WaitSec` | From `chips.json` | Seconds to wait for Stage 1 reboot into the bridge |
 | `-MaxRetries` | `3` | Consecutive failures per BSSID before cooldown |
 | `-FailureCooldownSec` | `45` | Cooldown seconds after hitting `-MaxRetries` |
-| `-AllowReflash` | *(switch)* | Allow flashing BSSIDs already present in `flashed_bssids.txt` |
+| `-AllowReflash` | *(switch)* | Allow flashing BSSIDs already listed in `flashed_bssids.txt` |
 | `-ForceNonDout` | *(switch)* | Override the ESP8285 DOUT (`0x03`) flash-mode safety block |
-| `-ScanOnly` | *(switch)* | Scan and list matching APs without connecting or flashing |
-
-Example with a dedicated USB Wi-Fi adapter and custom workspace:
-
-```powershell
-.\auto_conv.ps1 `
-  -TargetSource "D:\firmwares\my_rx_target.bin" `
-  -Interface "Wi-Fi 2" `
-  -WorkDir "D:\ota_logs" `
-  -SourcePassword "expresslrs"
-```
+| `-ScanOnly` | *(switch)* | Scan and display matching APs without connecting or flashing |
 
 ## Safety & Troubleshooting
 
-- **Do not remove power during `eboot` copy windows** (both Stage 1 and Stage 2). Power loss mid-copy can leave the receiver unable to boot over Wi-Fi and require UART/serial recovery (bridging GPIO0/BOOT pad to GND on power-up).
-- **Stage 1 `/forceupdate` bypass:** Because the bridge is not a stock ExpressLRS target, Stage 1 automatically confirms ExpressLRS's target-mismatch prompt. Double-check `-SourcePattern` and `-IgnorePattern` (e.g., via `-ScanOnly`) so you do not flash unintended devices nearby.
-- **DOUT safety check:** If the script refuses your target binary due to non-DOUT flash mode, recompile the receiver firmware for DOUT rather than using `-ForceNonDout`, unless you are certain your hardware uses another flash mode.
-- **PlatformIO not found:** Ensure `pio` is on `PATH` or installed in `%USERPROFILE%\.platformio\penv\Scripts\pio.exe`, or pass a prebuilt bridge binary with `-BridgeFirmware`.
-- **Re-flashing a receiver:** Run with `-AllowReflash` or remove the receiver's BSSID from `flashed_bssids.txt` inside your `-WorkDir`.
+- **Do not remove power during flash-copy windows** (Stage 1 or Stage 2). Power loss mid-copy can require UART/serial recovery (bridging GPIO0/BOOT to GND on power-up).
+- **Cross-chip protection:** Stage 2 checks `chip` in `/info` and refuses to flash if the connected bridge does not match the selected `-Chip`.
+- **Stage 1 `/forceupdate` bypass:** Stage 1 automatically confirms ExpressLRS target-mismatch prompts. Use `-ScanOnly` first to verify `-SourcePattern` and `-IgnorePattern`.
+- **DOUT safety check (ESP8285):** Non-DOUT target images are blocked by default. Recompile for DOUT rather than using `-ForceNonDout` unless your hardware requires another flash mode.
+- **Re-flashing a receiver:** Pass `-AllowReflash` or remove the receiver's BSSID from `logs\<chip>\flashed_bssids.txt`.

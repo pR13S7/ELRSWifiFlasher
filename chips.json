@@ -1,0 +1,61 @@
+{
+  "defaultChip": "esp8285",
+  "chips": {
+    "esp8285": {
+      "label": "ESP8285 (1 MB internal DOUT flash)",
+      "pioEnv": "esp8285",
+      "requireDout": true,
+      "stage1Format": "gz",
+      "maxBridgeRawBytes": 360000,
+      "maxBridgeGzBytes": 280000,
+      "maxTargetBytes": 700000,
+      "stage1WaitSec": 9,
+      "ebootWaitSec": 18,
+      "sourcePattern": "^(ExpressLRS|MILELRS)",
+      "stage1Ip": "10.0.0.1",
+      "stage2Ip": "192.168.4.1"
+    },
+    "esp32": {
+      "label": "ESP32 (4 MB flash)",
+      "pioEnv": "esp32",
+      "requireDout": false,
+      "stage1Format": "bin",
+      "maxBridgeRawBytes": 1400000,
+      "maxBridgeGzBytes": 900000,
+      "maxTargetBytes": 1966080,
+      "stage1WaitSec": 6,
+      "ebootWaitSec": 6,
+      "sourcePattern": "^(ExpressLRS|MILELRS)",
+      "stage1Ip": "10.0.0.1",
+      "stage2Ip": "192.168.4.1"
+    },
+    "esp32c3": {
+      "label": "ESP32-C3 (4 MB flash, RISC-V)",
+      "pioEnv": "esp32c3",
+      "requireDout": false,
+      "stage1Format": "bin",
+      "maxBridgeRawBytes": 1400000,
+      "maxBridgeGzBytes": 900000,
+      "maxTargetBytes": 1966080,
+      "stage1WaitSec": 6,
+      "ebootWaitSec": 6,
+      "sourcePattern": "^(ExpressLRS|MILELRS)",
+      "stage1Ip": "10.0.0.1",
+      "stage2Ip": "192.168.4.1"
+    },
+    "esp32s3": {
+      "label": "ESP32-S3 (4 MB+ flash)",
+      "pioEnv": "esp32s3",
+      "requireDout": false,
+      "stage1Format": "bin",
+      "maxBridgeRawBytes": 1400000,
+      "maxBridgeGzBytes": 900000,
+      "maxTargetBytes": 1966080,
+      "stage1WaitSec": 6,
+      "ebootWaitSec": 6,
+      "sourcePattern": "^(ExpressLRS|MILELRS)",
+      "stage1Ip": "10.0.0.1",
+      "stage2Ip": "192.168.4.1"
+    }
+  }
+}
