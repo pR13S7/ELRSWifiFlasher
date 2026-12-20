@@ -1,6 +1,6 @@
 # Wi-Fi OTA Bridge & Conveyor (ESP8285 / ESP32)
 
-A multi-chip Wi-Fi OTA bridge firmware and Windows PowerShell conveyor for batch-flashing ExpressLRS / MILELRS (and compatible ESP-based) receivers over Wi-Fi.
+A multi-chip Wi-Fi OTA bridge firmware and single-file Windows PowerShell conveyor (`auto_conv.ps1`) for batch-flashing ExpressLRS / MILELRS and compatible ESP-based receivers over Wi-Fi.
 
 Flashing runs in three stages:
 
@@ -41,7 +41,7 @@ sequenceDiagram
         Note over PC,RX: STAGE 2 — Flash Verified Target Firmware
         PC->>RX: Connect to RX_OTA_BRIDGE_XXXXXX (192.168.4.1)
         PC->>RX: GET /info
-        RX-->>PC: {"chip":"esp8285","chipId":"...","maxOtaSpace":...}
+        RX-->>PC: {"chip":"esp8285","bridgeVersion":"1.1.0","channel":1,"maxOtaSpace":...}
         Note over PC: Verify chip match + OTA space + DOUT (0x03)
         PC->>RX: POST /update (target.bin + X-FileSize + X-MD5)
         RX-->>PC: HTTP 200 OK -> Reboot & eboot flash copy
@@ -93,7 +93,7 @@ flowchart LR
     SRC["src/main.cpp\nsrc/board_config.h"] --> PIO["platformio.ini\n(esp8285 / esp32 / esp32c3 / esp32s3)"]
     PIO --> EXP["scripts/export_firmware.py"]
     EXP --> BR["firmware/{chip}/bridge/\nota_bridge.bin + .bin.gz"]
-    TGT["firmware/{chip}/targets/\n*.bin (user firmwares)"] --> CONV["auto_conv.ps1"]
+    TGT["firmware/{chip}/targets/\n*.bin / *.bin.gz"] --> CONV["auto_conv.ps1"]
     BR --> CONV
     CFG["chips.json\n(per-chip rules & limits)"] --> CONV
     CONV --> LOG["logs/{chip}/\nflashed_log.txt + flashed_bssids.txt"]
@@ -105,20 +105,20 @@ Built bridge binaries, target firmwares, and logs are all kept inside this proje
 
 ```text
 ota_bridge/
+├── auto_conv.ps1               # Single-file Windows Wi-Fi OTA conveyor
 ├── platformio.ini              # Shared settings + per-chip PlatformIO environments
 ├── chips.json                  # Per-chip limits, flash-mode rules, and timing profiles
-├── auto_conv.ps1               # Windows Wi-Fi discovery and two-stage flashing conveyor
 ├── scripts/
 │   └── export_firmware.py      # PlatformIO post-build hook -> firmware/<chip>/bridge/
 ├── docs/
 │   └── images/                 # Architecture & ESP8285 flash layout illustrations
 ├── src/
-│   ├── board_config.h          # Chip-specific Wi-Fi, OTA, and chip-ID helpers
+│   ├── board_config.h          # Chip-specific Wi-Fi (ch 1/6/11), OTA, and chip-ID helpers
 │   └── main.cpp                # Shared HTTP OTA bridge server
 ├── firmware/
 │   ├── esp8285/
 │   │   ├── bridge/             # Auto-exported ota_bridge.bin & ota_bridge.bin.gz
-│   │   └── targets/            # Place target ESP8285 .bin images here
+│   │   └── targets/            # Place target ESP8285 .bin or .bin.gz images here
 │   ├── esp32/
 │   │   ├── bridge/
 │   │   └── targets/
@@ -171,7 +171,7 @@ pio run -e esp32s3
 
 When booted, the bridge opens an access point named `RX_OTA_BRIDGE_<6-hex-chip-id>` (default IP `192.168.4.1`):
 
-- `GET /info` — returns JSON with `chip`, `chipId`, `mac`, `sketchSize`, `freeSketchSpace`, `maxOtaSpace`, and `flashSize`.
+- `GET /info` — returns JSON with `chip`, `bridgeVersion`, `channel`, `chipId`, `mac`, `sketchSize`, `freeSketchSpace`, `maxOtaSpace`, and `flashSize`.
 - `POST /update` — accepts a multipart upload of a raw ESP image (`0xE9`) or, on ESP8266/ESP8285, a gzip-compressed image (`0x1F 0x8B`).
   - `X-FileSize` *(optional)* — expected HTTP upload size in bytes.
   - `X-MD5` *(optional)* — 32-character hex MD5 verified by `Updater` (decompressed image MD5 for gzip).
@@ -182,13 +182,13 @@ When booted, the bridge opens an access point named `RX_OTA_BRIDGE_<6-hex-chip-i
 - Windows 10/11 with Wi-Fi support (`netsh.exe` and `curl.exe`, both built in)
 - PowerShell 5.1+
 - [PlatformIO](https://platformio.org/) CLI (`pio`) to build bridge firmware automatically — or prebuilt bridge files inside `firmware/<chip>/bridge/` (or passed via `-BridgeFirmware`)
-- Target firmware `.bin` compiled for the selected chip/receiver hardware
+- Target firmware `.bin` or `.bin.gz` compiled for the selected chip/receiver hardware
 
 ## Usage
 
 ### Interactive Mode
 
-Drop one or more target `.bin` files into `firmware/<chip>/targets/` (or pick any path on disk), then run:
+Drop one or more target `.bin` or `.bin.gz` files into `firmware/<chip>/targets/` (or pick any path on disk), then run:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
@@ -199,21 +199,19 @@ The script guides you through:
 
 1. Selecting the chip (`esp8285`, `esp32`, `esp32c3`, `esp32s3`, default `esp8285`)
 2. Selecting a Wi-Fi adapter (only shown if multiple Wi-Fi adapters are detected)
-3. Picking a `.bin` from `firmware/<chip>/targets/`, pasting/dragging any path, or pressing `B` to browse
+3. Picking a `.bin` or `.bin.gz` from `firmware/<chip>/targets/`, pasting/dragging any path, or pressing `B` to browse
 4. Confirming the Stage 1 Wi-Fi password (`Enter` keeps default `expresslrs`)
 
-If no stock receiver AP matching `-SourcePattern` is found after a few scans (default `3`, configurable via `-PromptAfterScans`), or whenever you press `M` during scanning, the script lists the visible Wi-Fi networks it detected so you can pick one manually (e.g., a custom-named MILELRS AP) and enter its password. Once Stage 1 succeeds on a manually chosen network, that SSID and password are remembered for the rest of the session so additional receivers with the same AP name flash automatically.
+If no stock receiver AP matching `-SourcePattern` is found after a few scans (default `3`, configurable via `-PromptAfterScans`), or whenever you press `M` during scanning, the script lists the visible Wi-Fi networks it detected so you can pick one manually (e.g., a custom-named MILELRS AP) and enter its password. Once Stage 1 succeeds on a manually chosen network, that SSID and password are remembered for the rest of the session.
 
 ### Non-Interactive / CLI Mode
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
-.\auto_conv.ps1 -Chip esp8285 -TargetSource ".\firmware\esp8285\targets\my_rx.bin"
+.\auto_conv.ps1 -Chip esp8285 -TargetSource ".\firmware\esp8285\targets\my_rx.bin.gz"
 ```
 
 ### Dry-Run Scan Mode
-
-Verify Wi-Fi detection and SSID filters without connecting or flashing:
 
 ```powershell
 .\auto_conv.ps1 -ScanOnly -SourcePattern "^(ExpressLRS|MILELRS)"
@@ -226,7 +224,7 @@ Stop the conveyor at any time with `Ctrl+C`.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `-Chip` | *(prompted / `esp8285`)* | Chip profile name from `chips.json` |
-| `-TargetSource` | *(prompted)* | Path to the Stage 2 target `.bin` firmware |
+| `-TargetSource` | *(prompted)* | Path to Stage 2 target `.bin` or `.bin.gz` (auto-decompressed & verified) |
 | `-BridgeFirmware` | *(auto-built)* | Optional path to a prebuilt bridge `.bin` or `.bin.gz` |
 | `-SourcePattern` | From `chips.json` | Regex matching Stage 1 receiver SSIDs |
 | `-IgnorePattern` | *(empty)* | Regex excluding matching Stage 1 SSIDs |
@@ -236,16 +234,16 @@ Stop the conveyor at any time with `Ctrl+C`.
 | `-Stage2Ip` | `192.168.4.1` | HTTP IP address of the Stage 2 bridge |
 | `-VerifyIp` | Same as `-Stage1Ip` | HTTP IP address used for Stage 3 post-flash alive check |
 | `-VerifyPassword` | Same as `-SourcePassword` | Wi-Fi password for the newly flashed receiver AP during Stage 3 |
-| `-VerifyTimeoutSec` | `75` | Seconds to wait for the newly flashed receiver AP to appear (press `S` to skip) |
-| `-SkipVerify` | *(switch)* | Skip Stage 3 Wi-Fi/HTTP alive check (only verifies bridge AP disappeared) |
+| `-VerifyTimeoutSec` | `75` | Seconds to wait for the newly flashed receiver AP (press `S` to skip) |
 | `-Interface` | *(auto/prompted)* | Windows Wi-Fi adapter name (useful for USB Wi-Fi dongles) |
 | `-LogsDir` | `.\logs\<chip>` | Directory for `flashed_log.txt` and `flashed_bssids.txt` |
 | `-EbootWaitSec` | From `chips.json` | Seconds to wait for Stage 2 flash copy |
 | `-Stage1WaitSec` | From `chips.json` | Seconds to wait for Stage 1 reboot into the bridge |
 | `-MaxRetries` | `3` | Consecutive failures per BSSID before cooldown |
 | `-FailureCooldownSec` | `45` | Cooldown seconds after hitting `-MaxRetries` |
-| `-PromptAfterScans` | `3` | Empty scans before prompting with visible Wi-Fi networks (`0` disables auto-prompt) |
-| `-NoManualPrompt` | *(switch)* | Disable interactive manual Wi-Fi selection during scanning |
+| `-PromptAfterScans` | `3` | Empty scans before prompting with visible Wi-Fi networks (`0` disables) |
+| `-NoManualPrompt` | *(switch)* | Disable interactive manual Wi-Fi picker during scanning |
+| `-SkipVerify` | *(switch)* | Skip Stage 3 post-flash Wi-Fi/HTTP alive check |
 | `-AllowReflash` | *(switch)* | Allow flashing BSSIDs already listed in `flashed_bssids.txt` |
 | `-ForceNonDout` | *(switch)* | Override the ESP8285 DOUT (`0x03`) flash-mode safety block |
 | `-ScanOnly` | *(switch)* | Scan and display matching APs without connecting or flashing |

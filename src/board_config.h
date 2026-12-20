@@ -2,6 +2,10 @@
 
 #include <Arduino.h>
 
+#ifndef BRIDGE_FW_VERSION
+    #define BRIDGE_FW_VERSION "1.1.0"
+#endif
+
 #if defined(ESP8266)
     #include <ESP8266WiFi.h>
     #include <ESP8266WebServer.h>
@@ -33,6 +37,10 @@ inline const char* bridgeChipName() {
     return BRIDGE_CHIP_NAME;
 }
 
+inline const char* bridgeFwVersion() {
+    return BRIDGE_FW_VERSION;
+}
+
 inline bool bridgeRequireDout() {
     return (BRIDGE_REQUIRE_DOUT != 0);
 }
@@ -51,6 +59,11 @@ inline uint32_t bridgeGetChipId() {
 #else
     return (uint32_t)(ESP.getEfuseMac() & 0xFFFFFFULL);
 #endif
+}
+
+inline int bridgeApChannel() {
+    static const int kChannels[3] = { 1, 6, 11 };
+    return kChannels[bridgeGetChipId() % 3];
 }
 
 inline size_t bridgeGetSketchSize() {
@@ -113,5 +126,5 @@ inline void bridgeStartWifiAp(const char* ssid) {
     WiFi.setSleep(false);
     WiFi.setTxPower(WIFI_POWER_19_5dBm);
 #endif
-    WiFi.softAP(ssid);
+    WiFi.softAP(ssid, nullptr, bridgeApChannel());
 }

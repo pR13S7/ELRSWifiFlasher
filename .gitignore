@@ -1,6 +1,7 @@
 .pio
 /.vscode
 logs/
+firmware/*/bridge/*
 !firmware/*/bridge/.gitkeep
 firmware/*/targets/*
 !firmware/*/targets/.gitkeep

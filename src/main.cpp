@@ -38,11 +38,13 @@ static bool parsePositiveSize(const String& s, size_t& out) {
 }
 
 static void handleInfo() {
-    char buf[260];
+    char buf[320];
     snprintf(
         buf, sizeof(buf),
-        "{\"chip\":\"%s\",\"chipId\":\"%06X\",\"mac\":\"%s\",\"sketchSize\":%u,\"freeSketchSpace\":%u,\"maxOtaSpace\":%u,\"flashSize\":%u}",
+        "{\"chip\":\"%s\",\"bridgeVersion\":\"%s\",\"channel\":%d,\"chipId\":\"%06X\",\"mac\":\"%s\",\"sketchSize\":%u,\"freeSketchSpace\":%u,\"maxOtaSpace\":%u,\"flashSize\":%u}",
         bridgeChipName(),
+        bridgeFwVersion(),
+        bridgeApChannel(),
         (unsigned)bridgeGetChipId(),
         WiFi.softAPmacAddress().c_str(),
         (unsigned)bridgeGetSketchSize(),
