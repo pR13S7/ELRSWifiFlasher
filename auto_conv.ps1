@@ -8,14 +8,18 @@ param(
     [string]$BridgePrefix       = "RX_OTA_BRIDGE",
     [string]$Stage1Ip           = "",
     [string]$Stage2Ip           = "",
+    [string]$VerifyIp           = "",
+    [string]$VerifyPassword     = "",
     [string]$Interface          = "",
     [string]$LogsDir            = "",
     [int]$EbootWaitSec          = 0,
     [int]$Stage1WaitSec         = 0,
+    [int]$VerifyTimeoutSec      = 75,
     [int]$MaxRetries            = 3,
     [int]$FailureCooldownSec    = 45,
     [int]$PromptAfterScans      = 3,
     [switch]$NoManualPrompt,
+    [switch]$SkipVerify,
     [switch]$AllowReflash,
     [switch]$ForceNonDout,
     [switch]$ScanOnly
@@ -477,6 +481,9 @@ if (-not $PSBoundParameters.ContainsKey("Stage1Ip") -or [string]::IsNullOrWhiteS
 }
 if (-not $PSBoundParameters.ContainsKey("Stage2Ip") -or [string]::IsNullOrWhiteSpace($Stage2Ip)) {
     $Stage2Ip = [string]$chipCfg.stage2Ip
+}
+if (-not $PSBoundParameters.ContainsKey("VerifyIp") -or [string]::IsNullOrWhiteSpace($VerifyIp)) {
+    $VerifyIp = $Stage1Ip
 }
 if (-not $PSBoundParameters.ContainsKey("Stage1WaitSec") -or $Stage1WaitSec -le 0) {
     $Stage1WaitSec = [int]$chipCfg.stage1WaitSec
@@ -948,14 +955,154 @@ function Select-ManualStage1Network {
     }
 }
 
-function Test-ManualPickerHotkey {
+function Test-Hotkey([ConsoleKey]$targetKey) {
     try {
         while ([Console]::KeyAvailable) {
             $k = [Console]::ReadKey($true)
-            if ($k.Key -eq [ConsoleKey]::M) { return $true }
+            if ($k.Key -eq $targetKey) { return $true }
         }
     } catch {}
     return $false
+}
+
+function Test-ElrsBoardAlive([string]$ip) {
+    # 1. Try ELRS /config JSON endpoint first
+    $cfgCall = Invoke-Native -FilePath "curl.exe" -Arguments @(
+        "-sS", "-w", "`nHTTP:%{http_code}",
+        "--connect-timeout", "5", "--max-time", "8",
+        "http://${ip}/config"
+    )
+    $cfgParsed = Parse-CurlResponse $cfgCall.Output
+    if ($cfgCall.ExitCode -eq 0 -and $cfgParsed.HttpCode -eq 200 -and -not [string]::IsNullOrWhiteSpace($cfgParsed.Body)) {
+        $parts = @()
+        try {
+            $j = $cfgParsed.Body | ConvertFrom-Json -ErrorAction Stop
+            $containers = @($j)
+            if ($j.settings) { $containers += $j.settings }
+            if ($j.config)   { $containers += $j.config }
+            foreach ($key in @("product_name", "target", "version", "reg_domain", "domain")) {
+                foreach ($obj in $containers) {
+                    if ($obj -and ($obj.PSObject.Properties.Name -contains $key)) {
+                        $val = "$($obj.$key)".Trim()
+                        if ($val) {
+                            $parts += "$key=$val"
+                            break
+                        }
+                    }
+                }
+            }
+        } catch {}
+        $summary = if ($parts.Count -gt 0) { $parts -join ", " } else { "/config HTTP 200 ($($cfgParsed.Body.Length) B)" }
+        return [PSCustomObject]@{ Alive = $true; Endpoint = "/config"; HttpCode = 200; Summary = $summary }
+    }
+
+    # 2. Fallback to root web UI (/) for firmware variants without /config
+    $rootCall = Invoke-Native -FilePath "curl.exe" -Arguments @(
+        "-sS", "-w", "`nHTTP:%{http_code}",
+        "--connect-timeout", "5", "--max-time", "8",
+        "http://${ip}/"
+    )
+    $rootParsed = Parse-CurlResponse $rootCall.Output
+    if ($rootCall.ExitCode -eq 0 -and $rootParsed.HttpCode -eq 200 -and -not [string]::IsNullOrWhiteSpace($rootParsed.Body)) {
+        $summary = if ($rootParsed.Body -match '(?is)<title>\s*(.*?)\s*</title>') {
+            "title='$($Matches[1].Trim())'"
+        } else {
+            "/ HTTP 200 ($($rootParsed.Body.Length) B)"
+        }
+        return [PSCustomObject]@{ Alive = $true; Endpoint = "/"; HttpCode = 200; Summary = $summary }
+    }
+
+    $errText = if ($rootCall.ExitCode -ne 0) {
+        $rootCall.Output.Trim()
+    } else {
+        "HTTP $($rootParsed.HttpCode)"
+    }
+    return [PSCustomObject]@{ Alive = $false; Endpoint = "/"; HttpCode = $rootParsed.HttpCode; Summary = $errText }
+}
+
+function Invoke-PostFlashVerify {
+    param(
+        [string]$BridgeSsid,
+        [string]$ExpectedBssid,
+        [string]$VerifyIp,
+        [ref]$VerifyPasswordRef,
+        [int]$TimeoutSec,
+        [bool]$AllowPrompt
+    )
+
+    Write-Host "[VERIFY] Waiting up to ${TimeoutSec}s for flashed receiver ($ExpectedBssid) Wi-Fi AP (press 'S' to skip)..." -ForegroundColor Cyan
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $bootedNet = $null
+
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+        if (Test-Hotkey ([ConsoleKey]::S)) {
+            Write-Host "`n[VERIFY] Skipped by user." -ForegroundColor DarkYellow
+            return [PSCustomObject]@{ Status = "SKIPPED"; Ssid = ""; Summary = "skipped by user" }
+        }
+
+        $scanNets = @(Get-VisibleNetworks)
+
+        # If the old bridge AP is still up, eboot did not switch to the new firmware
+        $stillBridge = $scanNets | Where-Object { $_.SSID -eq $BridgeSsid -and $_.BSSID -eq $ExpectedBssid } | Select-Object -First 1
+        if ($stillBridge) {
+            Write-Host "`n[VERIFY] FAIL: Bridge AP '$BridgeSsid' ($ExpectedBssid) is still broadcasting!" -ForegroundColor Red
+            return [PSCustomObject]@{ Status = "STILL_BRIDGE"; Ssid = $BridgeSsid; Summary = "bridge still active after flash" }
+        }
+
+        # Match the newly booted receiver by exact BSSID (new SSID != bridge SSID)
+        $bootedNet = $scanNets | Where-Object { $_.BSSID -eq $ExpectedBssid -and $_.SSID -ne $BridgeSsid } | Select-Object -First 1
+        if ($bootedNet) { break }
+
+        $elapsed = [int]$sw.Elapsed.TotalSeconds
+        Write-Host -NoNewline "`r[VERIFY] Waiting for receiver Wi-Fi ($ExpectedBssid)... ${elapsed}s / ${TimeoutSec}s   " -ForegroundColor Gray
+        Start-Sleep -Seconds 1
+    }
+    Write-Host ""
+
+    if (-not $bootedNet) {
+        Write-Host "[VERIFY] TIMEOUT: Receiver ($ExpectedBssid) Wi-Fi AP did not appear within ${TimeoutSec}s." -ForegroundColor Red
+        return [PSCustomObject]@{ Status = "TIMEOUT"; Ssid = ""; Summary = "no Wi-Fi AP within ${TimeoutSec}s" }
+    }
+
+    $vSsid = $bootedNet.SSID
+    $vPass = if ($bootedNet.IsOpen) { "" } else { $VerifyPasswordRef.Value }
+    Write-Host "[VERIFY] Found booted AP '$vSsid' ($ExpectedBssid, $($bootedNet.Signal)%, open=$($bootedNet.IsOpen)) -> connecting..." -ForegroundColor Cyan
+
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        try {
+            $conn = Connect-Ssid $vSsid $vPass $VerifyIp 20
+            if (-not $conn.Connected) {
+                if ($attempt -eq 1 -and (-not $bootedNet.IsOpen) -and $AllowPrompt) {
+                    Write-Host "[VERIFY] Could not connect to '$vSsid' at ${VerifyIp}:80 with current password." -ForegroundColor Yellow
+                    $newPw = Read-Host "Enter Wi-Fi password for flashed AP '$vSsid' [Enter = abort verify]"
+                    if (-not [string]::IsNullOrEmpty($newPw)) {
+                        $vPass = $newPw
+                        continue
+                    }
+                }
+                Write-Host "[VERIFY] FAIL: Connected AP '$vSsid' did not answer on ${VerifyIp}:80." -ForegroundColor Red
+                return [PSCustomObject]@{ Status = "CONNECT_FAIL"; Ssid = $vSsid; Summary = "cannot reach ${VerifyIp}:80" }
+            }
+
+            if (-not $bootedNet.IsOpen -and $vPass -ne $VerifyPasswordRef.Value) {
+                $VerifyPasswordRef.Value = $vPass
+            }
+
+            $alive = Test-ElrsBoardAlive $VerifyIp
+            if ($alive.Alive) {
+                Write-Host "[VERIFY] ELRS ALIVE! AP='$vSsid' | $($alive.Endpoint) HTTP $($alive.HttpCode) | $($alive.Summary)" -ForegroundColor Green
+                return [PSCustomObject]@{ Status = "OK"; Ssid = $vSsid; Summary = $alive.Summary }
+            }
+
+            Write-Host "[VERIFY] FAIL: Connected to '$vSsid' but HTTP health check failed ($($alive.Summary))." -ForegroundColor Red
+            return [PSCustomObject]@{ Status = "HTTP_FAIL"; Ssid = $vSsid; Summary = $alive.Summary }
+        } finally {
+            Disconnect-Wlan
+            Remove-WlanProfile $vSsid
+        }
+    }
+
+    return [PSCustomObject]@{ Status = "CONNECT_FAIL"; Ssid = $vSsid; Summary = "connection failed" }
 }
 
 # 7. Conveyor loop
@@ -981,11 +1128,14 @@ if ($ScanOnly) {
     Write-Host "  MD5      : $targetMd5" -ForegroundColor Gray
     Write-Host "  Pattern  : $SourcePattern" -ForegroundColor Gray
     Write-Host "  Skip DB  : $($doneBssids.Count) already flashed BSSIDs" -ForegroundColor Gray
+    Write-Host "  Verify   : $(if ($SkipVerify) { 'DISABLED (-SkipVerify)' } else { "ENABLED (wait up to ${VerifyTimeoutSec}s, HTTP ${VerifyIp})" })" -ForegroundColor Gray
     if (-not $NoManualPrompt) {
         Write-Host "  Manual   : Press 'M' anytime (or wait $PromptAfterScans scans) to pick Wi-Fi manually" -ForegroundColor DarkGray
     }
 }
 Write-Host "==========================================================" -ForegroundColor Cyan
+
+$activeVerifyPass = if (-not [string]::IsNullOrEmpty($VerifyPassword)) { $VerifyPassword } else { $SourcePassword }
 
 try {
     while ($true) {
@@ -1113,29 +1263,63 @@ try {
                 }
                 Write-Host ""
 
-                # Verify bridge AP disappeared (confirms reboot out of bridge firmware)
-                $postNets = @(Get-VisibleNetworks)
-                $stillBridge = $postNets | Where-Object { $_.SSID -eq $bSsid -and $_.BSSID -eq $bBssid } | Select-Object -First 1
-                if ($stillBridge) {
-                    Write-Host "[WARN] Bridge AP '$bSsid' ($bBssid) is still broadcasting after wait! Not marking as flashed." -ForegroundColor Red
+                # STAGE 3: Post-flash alive verification (connect to newly booted ELRS AP & check HTTP)
+                $verifyResult = $null
+                if ($SkipVerify) {
+                    $postNets = @(Get-VisibleNetworks)
+                    $stillBridge = $postNets | Where-Object { $_.SSID -eq $bSsid -and $_.BSSID -eq $bBssid } | Select-Object -First 1
+                    if ($stillBridge) {
+                        Write-Host "[WARN] Bridge AP '$bSsid' ($bBssid) is still broadcasting after wait! Not marking as flashed." -ForegroundColor Red
+                        Register-BssidFailure $bBssid "bridge still present after flash"
+                        try { [console]::Beep(400, 500) } catch {}
+                        Start-Sleep -Seconds 2
+                        continue
+                    }
+                    $verifyResult = [PSCustomObject]@{ Status = "SKIPPED"; Ssid = ""; Summary = "verify skipped" }
+                } else {
+                    $verifyResult = Invoke-PostFlashVerify `
+                        -BridgeSsid $bSsid `
+                        -ExpectedBssid $bBssid `
+                        -VerifyIp $VerifyIp `
+                        -VerifyPasswordRef ([ref]$activeVerifyPass) `
+                        -TimeoutSec $VerifyTimeoutSec `
+                        -AllowPrompt (-not $NoManualPrompt)
+                }
+
+                $srcName = if ($stage1ByBssid.ContainsKey($bBssid)) { $stage1ByBssid[$bBssid] } else { "direct_bridge" }
+                $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+                if ($verifyResult.Status -eq "STILL_BRIDGE") {
+                    "$stamp | FAIL | chip=$Chip | bssid=$bBssid | id=$chipId | src=$srcName | target=$targetFileName | verify=STILL_BRIDGE" | Add-Content -LiteralPath $logFile
                     Register-BssidFailure $bBssid "bridge still present after flash"
                     try { [console]::Beep(400, 500) } catch {}
                     Start-Sleep -Seconds 2
                     continue
                 }
 
+                if ($verifyResult.Status -ne "OK" -and $verifyResult.Status -ne "SKIPPED") {
+                    "$stamp | WARN | chip=$Chip | bssid=$bBssid | id=$chipId | src=$srcName | target=$targetFileName | verify=$($verifyResult.Status) | detail=$($verifyResult.Summary)" | Add-Content -LiteralPath $logFile
+                    Write-Host "[WARN] Flash uploaded OK, but post-flash alive check failed ($($verifyResult.Status): $($verifyResult.Summary)). Verify receiver manually before shipping." -ForegroundColor Red
+                    Register-BssidFailure $bBssid "post-flash verify $($verifyResult.Status)"
+                    try { [console]::Beep(400, 500); [console]::Beep(300, 500) } catch {}
+                    Start-Sleep -Seconds 2
+                    continue
+                }
+
                 $doneCount++
                 Clear-BssidFailure $bBssid
-                $srcName = if ($stage1ByBssid.ContainsKey($bBssid)) { $stage1ByBssid[$bBssid] } else { "direct_bridge" }
-                $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-                "$stamp | #$doneCount | OK | chip=$Chip | bssid=$bBssid | id=$chipId | src=$srcName | target=$targetFileName | size=$binLen | md5=$targetMd5" | Add-Content -LiteralPath $logFile
+                "$stamp | #$doneCount | OK | chip=$Chip | bssid=$bBssid | id=$chipId | src=$srcName | target=$targetFileName | size=$binLen | md5=$targetMd5 | verify=$($verifyResult.Status) | post_ssid=$($verifyResult.Ssid) | info=$($verifyResult.Summary)" | Add-Content -LiteralPath $logFile
 
                 if (-not $AllowReflash) {
                     [void]$doneBssids.Add($bBssid)
                     $bBssid | Add-Content -LiteralPath $bssidFile
+                } else {
+                    # Brief cooldown so -AllowReflash does not immediately re-grab the freshly verified board before unplugging
+                    $failTracker[$bBssid] = @{ Count = 0; CooldownUntil = [DateTime]::UtcNow.AddSeconds(20) }
                 }
 
-                Write-Host "[DONE #$doneCount] FLASHED & VERIFIED ($Chip / $bBssid / $chipId)! Safe to unplug this receiver." -ForegroundColor Green
+                $doneStatusText = if ($verifyResult.Status -eq "OK") { "FLASHED & VERIFIED ALIVE" } else { "FLASHED (VERIFY SKIPPED)" }
+                Write-Host "[DONE #$doneCount] $doneStatusText ($Chip / $bBssid / $chipId)! Safe to unplug this receiver." -ForegroundColor Green
                 try { [console]::Beep(1000, 180); [console]::Beep(1500, 320) } catch {}
                 Start-Sleep -Seconds 2
             } else {
@@ -1259,7 +1443,7 @@ try {
         }
 
         $emptyScans++
-        $hotkeyPressed = Test-ManualPickerHotkey
+        $hotkeyPressed = Test-Hotkey ([ConsoleKey]::M)
         $shouldPromptManual = (-not $NoManualPrompt) -and ($nets.Count -gt 0) -and (
             $hotkeyPressed -or
             ((-not $silentAutoScan) -and ($PromptAfterScans -gt 0) -and ($emptyScans -ge $PromptAfterScans))

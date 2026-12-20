@@ -2,10 +2,102 @@
 
 A multi-chip Wi-Fi OTA bridge firmware and Windows PowerShell conveyor for batch-flashing ExpressLRS / MILELRS (and compatible ESP-based) receivers over Wi-Fi.
 
-Flashing runs in two stages:
+Flashing runs in three stages:
 
 1. **Stage 1 (Install Bridge):** Detects a receiver's Wi-Fi AP, uploads the compact bridge firmware for the selected chip, and waits for it to reboot into `RX_OTA_BRIDGE_<chip-id>`.
-2. **Stage 2 (Install Target Firmware):** Connects to the bridge AP, verifies chip match and available OTA space via `/info`, uploads the target `.bin` with size and MD5 verification, waits for the flash copy, and confirms the bridge AP is gone before marking the receiver done.
+2. **Stage 2 (Install Target Firmware):** Connects to the bridge AP, verifies chip match and available OTA space via `/info`, uploads the target `.bin` with size and MD5 verification, and waits for the flash copy to complete.
+3. **Stage 3 (Verify Alive):** Waits for the newly flashed receiver to come up on Wi-Fi (matching the same BSSID), connects to its AP, and probes `http://10.0.0.1/config` (falling back to `/`) to confirm the ELRS/MILELRS board booted and is responding before logging `OK` and marking it done.
+
+![Wi-Fi OTA Bridge & Conveyor — 3-Stage Flashing Flow](docs/images/workflow_overview.jpg)
+
+## Why a Two-Stage Bridge Is Needed (ESP8285 1 MB Flash)
+
+On 1 MB ESP8285 receivers, the stock ExpressLRS/MILELRS image typically uses ~650 KB, leaving only ~350 KB of free OTA space — too small to upload a ~630 KB target firmware directly. Flashing the compact bridge (~307 KB raw / ~224 KB `.gz`) first frees ~708 KB of OTA space so the final target image fits cleanly with MD5 and DOUT verification.
+
+![Why Two-Stage OTA Is Needed on ESP8285 (1 MB Flash)](docs/images/flash_memory_layout.jpg)
+
+## Architecture & Flow Diagrams
+
+### 3-Stage Protocol Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant PC as auto_conv.ps1 (Windows PC)
+    participant RX as Receiver (ESP8285 / ESP32)
+
+    rect rgb(14, 116, 144)
+        Note over PC,RX: STAGE 1 — Install Compact Bridge
+        PC->>RX: Connect to Stock ELRS / MILELRS AP (10.0.0.1)
+        PC->>RX: POST /update (ota_bridge.bin.gz or .bin)
+        alt Target Mismatch Response
+            RX-->>PC: HTTP 200 {"status":"mismatch"}
+            PC->>RX: POST /forceupdate (action=confirm)
+        end
+        RX-->>PC: HTTP 200 OK -> Reboot into Bridge AP
+    end
+
+    rect rgb(180, 83, 9)
+        Note over PC,RX: STAGE 2 — Flash Verified Target Firmware
+        PC->>RX: Connect to RX_OTA_BRIDGE_XXXXXX (192.168.4.1)
+        PC->>RX: GET /info
+        RX-->>PC: {"chip":"esp8285","chipId":"...","maxOtaSpace":...}
+        Note over PC: Verify chip match + OTA space + DOUT (0x03)
+        PC->>RX: POST /update (target.bin + X-FileSize + X-MD5)
+        RX-->>PC: HTTP 200 OK -> Reboot & eboot flash copy
+    end
+
+    rect rgb(6, 95, 70)
+        Note over PC,RX: STAGE 3 — Post-Flash Alive Check
+        Note over PC: Wait for same BSSID on new non-bridge SSID
+        PC->>RX: Connect to Booted ELRS AP (10.0.0.1)
+        PC->>RX: GET /config (fallback: GET /)
+        RX-->>PC: HTTP 200 OK (target, version, domain)
+        Note over PC: Log to flashed_log.txt & mark BSSID done
+    end
+```
+
+### Conveyor Loop & Manual Wi-Fi Fallback
+
+```mermaid
+flowchart TD
+    A["Live Wi-Fi Scan (wlanapi.dll + netsh)"] --> B{"RX_OTA_BRIDGE* AP\neligible?"}
+    B -- Yes --> C["STAGE 2: GET /info\nVerify chip & OTA space"]
+    C --> D["POST /update target.bin\n(X-FileSize + X-MD5 + DOUT)"]
+    D -- OK --> E["Wait eboot copy"]
+    E --> F["STAGE 3: Wait same BSSID\nConnect & GET /config"]
+    F -- Alive --> G["Log OK + add BSSID\nto flashed_bssids.txt"]
+    F -- Fail/Timeout --> H["Log WARN + Cooldown BSSID"]
+    D -- Fail --> H
+
+    B -- No --> I{"Stock or remembered\ncustom AP eligible?"}
+    I -- Yes --> J["STAGE 1: POST /update bridge\n(auto /forceupdate on mismatch)"]
+    J -- OK --> K["Wait reboot into Bridge AP"]
+    J -- Fail --> H
+
+    I -- No --> L{"Empty scans >= PromptAfterScans\nor 'M' pressed?"}
+    L -- Yes --> M["List Visible Wi-Fi APs\nPick AP + Enter Password"]
+    M -- Selected --> J
+    M -- Rescan/Auto --> A
+    L -- No --> A
+
+    G --> A
+    H --> A
+    K --> A
+```
+
+### Multi-Chip Build & Project Flow
+
+```mermaid
+flowchart LR
+    SRC["src/main.cpp\nsrc/board_config.h"] --> PIO["platformio.ini\n(esp8285 / esp32 / esp32c3 / esp32s3)"]
+    PIO --> EXP["scripts/export_firmware.py"]
+    EXP --> BR["firmware/<chip>/bridge/\nota_bridge.bin + .bin.gz"]
+    TGT["firmware/<chip>/targets/\n*.bin (user firmwares)"] --> CONV["auto_conv.ps1"]
+    BR --> CONV
+    CFG["chips.json\n(per-chip rules & limits)"] --> CONV
+    CONV --> LOG["logs/<chip>/\nflashed_log.txt + flashed_bssids.txt"]
+```
 
 ## Project Structure
 
@@ -18,6 +110,8 @@ ota_bridge/
 ├── auto_conv.ps1               # Windows Wi-Fi discovery and two-stage flashing conveyor
 ├── scripts/
 │   └── export_firmware.py      # PlatformIO post-build hook -> firmware/<chip>/bridge/
+├── docs/
+│   └── images/                 # Architecture & ESP8285 flash layout illustrations
 ├── src/
 │   ├── board_config.h          # Chip-specific Wi-Fi, OTA, and chip-ID helpers
 │   └── main.cpp                # Shared HTTP OTA bridge server
@@ -140,6 +234,10 @@ Stop the conveyor at any time with `Ctrl+C`.
 | `-BridgePrefix` | `RX_OTA_BRIDGE` | SSID prefix for Stage 2 bridge networks |
 | `-Stage1Ip` | `10.0.0.1` | HTTP IP address of Stage 1 receivers |
 | `-Stage2Ip` | `192.168.4.1` | HTTP IP address of the Stage 2 bridge |
+| `-VerifyIp` | Same as `-Stage1Ip` | HTTP IP address used for Stage 3 post-flash alive check |
+| `-VerifyPassword` | Same as `-SourcePassword` | Wi-Fi password for the newly flashed receiver AP during Stage 3 |
+| `-VerifyTimeoutSec` | `75` | Seconds to wait for the newly flashed receiver AP to appear (press `S` to skip) |
+| `-SkipVerify` | *(switch)* | Skip Stage 3 Wi-Fi/HTTP alive check (only verifies bridge AP disappeared) |
 | `-Interface` | *(auto/prompted)* | Windows Wi-Fi adapter name (useful for USB Wi-Fi dongles) |
 | `-LogsDir` | `.\logs\<chip>` | Directory for `flashed_log.txt` and `flashed_bssids.txt` |
 | `-EbootWaitSec` | From `chips.json` | Seconds to wait for Stage 2 flash copy |
