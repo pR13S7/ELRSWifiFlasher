@@ -7,19 +7,60 @@ ESP8266WebServer server(80);
 
 static bool shouldReboot = false;
 static uint32_t rebootAt = 0;
-static String uploadErr = "";
+
+static bool uploadStarted = false;
+static bool uploadCompleted = false;
 static bool headerChecked = false;
+static bool isGzipUpload = false;
+static bool allowNonDout = false;
+static uint8_t headerBuf[4];
+static size_t headerLen = 0;
 static size_t expectedSize = 0;
+static String expectedMd5 = "";
+static String uploadErr = "";
+
+static bool isValidHexMd5(const String& s) {
+    if (s.length() != 32) return false;
+    for (size_t i = 0; i < 32; i++) {
+        char c = s[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool parsePositiveSize(const String& s, size_t& out) {
+    String t = s;
+    t.trim();
+    if (t.length() == 0 || t[0] == '-') return false;
+    char* endPtr = nullptr;
+    unsigned long val = strtoul(t.c_str(), &endPtr, 10);
+    if (endPtr == t.c_str() || *endPtr != '\0' || val == 0) return false;
+    out = (size_t)val;
+    return true;
+}
+
+static size_t getMaxOtaSpace() {
+    size_t freeSpace = ESP.getFreeSketchSpace();
+    return (freeSpace > 0x1000) ? ((freeSpace - 0x1000) & 0xFFFFF000) : 0;
+}
+
+static void abortUpdateIfRunning() {
+    if (Update.isRunning()) {
+        Update.end(false);
+    }
+}
 
 static void handleInfo() {
     char buf[220];
     snprintf(
         buf, sizeof(buf),
-        "{\"chipId\":\"%06X\",\"mac\":\"%s\",\"sketchSize\":%u,\"freeSketchSpace\":%u,\"flashSize\":%u}",
+        "{\"chipId\":\"%06X\",\"mac\":\"%s\",\"sketchSize\":%u,\"freeSketchSpace\":%u,\"maxOtaSpace\":%u,\"flashSize\":%u}",
         ESP.getChipId(),
         WiFi.softAPmacAddress().c_str(),
         ESP.getSketchSize(),
         ESP.getFreeSketchSpace(),
+        (unsigned)getMaxOtaSpace(),
         ESP.getFlashChipRealSize()
     );
     server.sendHeader("Connection", "close");
@@ -28,85 +69,167 @@ static void handleInfo() {
 
 static void handleUpdateFinish() {
     server.sendHeader("Connection", "close");
-    if (uploadErr.length() == 0 && !Update.hasError()) {
+    bool ok = uploadStarted && uploadCompleted && uploadErr.length() == 0 && !Update.hasError() && Update.isFinished();
+
+    String errMsg = uploadErr;
+    if (!ok && errMsg.length() == 0) {
+        errMsg = Update.hasError() ? Update.getErrorString() : String("No firmware uploaded");
+    }
+
+    uploadStarted = false;
+    uploadCompleted = false;
+    uploadErr = "";
+
+    if (ok) {
         server.send(200, "text/plain", "OK");
         shouldReboot = true;
         rebootAt = millis() + 800;
     } else {
-        String msg = uploadErr.length() ? uploadErr : Update.getErrorString();
-        server.send(400, "text/plain", "ERR: " + msg);
+        abortUpdateIfRunning();
+        server.send(400, "text/plain", "ERR: " + errMsg);
     }
+}
+
+static bool beginUpdateFromHeader() {
+    bool isRawEsp = (headerBuf[0] == 0xE9);
+    bool isGzip = (headerBuf[0] == 0x1F && headerBuf[1] == 0x8B);
+
+    if (!isRawEsp && !isGzip) {
+        uploadErr = "Invalid firmware header";
+        return false;
+    }
+
+    // ESP8285 internal 1 MB flash requires DOUT mode (header byte 2 == 0x03).
+    if (isRawEsp && headerBuf[2] != 0x03 && !allowNonDout) {
+        uploadErr = "Non-DOUT flash mode rejected";
+        return false;
+    }
+
+    isGzipUpload = isGzip;
+    size_t maxSketchSpace = getMaxOtaSpace();
+    size_t updateSize = (!isGzipUpload && expectedSize > 0) ? expectedSize : maxSketchSpace;
+
+    if (updateSize == 0 || updateSize > maxSketchSpace) {
+        uploadErr = "Not enough flash space";
+        return false;
+    }
+
+    if (!Update.begin(updateSize, U_FLASH)) {
+        uploadErr = Update.getErrorString();
+        return false;
+    }
+
+    // setMD5 must be called strictly after Update.begin().
+    if (expectedMd5.length() > 0) {
+        if (!Update.setMD5(expectedMd5.c_str())) {
+            uploadErr = "Invalid X-MD5 header";
+            abortUpdateIfRunning();
+            return false;
+        }
+    }
+
+    if (Update.write(headerBuf, headerLen) != headerLen) {
+        uploadErr = Update.getErrorString();
+        abortUpdateIfRunning();
+        return false;
+    }
+
+    headerChecked = true;
+    return true;
 }
 
 static void handleUpdateUpload() {
     HTTPUpload& upload = server.upload();
 
     if (upload.status == UPLOAD_FILE_START) {
-        uploadErr = "";
+        uploadStarted = true;
+        uploadCompleted = false;
         headerChecked = false;
+        isGzipUpload = false;
+        allowNonDout = false;
+        headerLen = 0;
         expectedSize = 0;
+        expectedMd5 = "";
+        uploadErr = "";
 
-        size_t freeSpace = ESP.getFreeSketchSpace();
-        size_t maxSketchSpace = (freeSpace > 0x1000) ? ((freeSpace - 0x1000) & 0xFFFFF000) : 0;
+        if (shouldReboot) {
+            uploadErr = "Reboot pending";
+            return;
+        }
+
+        abortUpdateIfRunning();
 
         if (server.hasHeader("X-FileSize")) {
-            expectedSize = (size_t)strtoul(server.header("X-FileSize").c_str(), nullptr, 10);
+            if (!parsePositiveSize(server.header("X-FileSize"), expectedSize)) {
+                uploadErr = "Invalid X-FileSize header";
+                return;
+            }
         }
 
-        size_t updateSize = expectedSize ? expectedSize : maxSketchSpace;
-        if (updateSize == 0 || updateSize > freeSpace) {
-            uploadErr = "Not enough flash space";
-            return;
-        }
-
-        if (!Update.begin(updateSize, U_FLASH)) {
-            uploadErr = Update.getErrorString();
-            return;
-        }
-
-        // Важливо: setMD5 викликається строго ПІСЛЯ Update.begin()
         if (server.hasHeader("X-MD5")) {
             String md5 = server.header("X-MD5");
             md5.trim();
-            if (md5.length() == 32) {
-                Update.setMD5(md5.c_str());
-            }
-        }
-    } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (uploadErr.length() > 0) return;
-
-        if (!headerChecked && upload.currentSize > 0) {
-            uint8_t b0 = upload.buf[0];
-            bool isRawEsp = (b0 == 0xE9);
-            bool isGzip = (upload.currentSize >= 2 && b0 == 0x1F && upload.buf[1] == 0x8B);
-            if (!isRawEsp && !isGzip) {
-                uploadErr = "Invalid firmware header";
-                Update.end(false);
+            if (!isValidHexMd5(md5)) {
+                uploadErr = "Invalid X-MD5 header";
                 return;
             }
-            headerChecked = true;
+            expectedMd5 = md5;
         }
 
-        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-            uploadErr = Update.getErrorString();
-            Update.end(false);
+        if (server.hasHeader("X-Allow-Non-Dout")) {
+            String v = server.header("X-Allow-Non-Dout");
+            v.trim();
+            allowNonDout = (v == "1" || v.equalsIgnoreCase("true"));
+        }
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (uploadErr.length() > 0 || upload.currentSize == 0) return;
+
+        size_t offset = 0;
+        if (!headerChecked) {
+            size_t need = sizeof(headerBuf) - headerLen;
+            size_t take = (upload.currentSize < need) ? upload.currentSize : need;
+            memcpy(headerBuf + headerLen, upload.buf, take);
+            headerLen += take;
+            offset += take;
+
+            if (headerLen < sizeof(headerBuf)) {
+                return;
+            }
+            if (!beginUpdateFromHeader()) {
+                return;
+            }
+        }
+
+        size_t remaining = upload.currentSize - offset;
+        if (remaining > 0) {
+            if (Update.write(upload.buf + offset, remaining) != remaining) {
+                uploadErr = Update.getErrorString();
+                abortUpdateIfRunning();
+            }
         }
     } else if (upload.status == UPLOAD_FILE_END) {
         if (uploadErr.length() > 0) {
-            if (Update.isRunning()) Update.end(false);
+            abortUpdateIfRunning();
+            return;
+        }
+        if (!headerChecked) {
+            uploadErr = "Firmware image too small";
+            abortUpdateIfRunning();
             return;
         }
         if (expectedSize > 0 && upload.totalSize != expectedSize) {
             uploadErr = "Uploaded size mismatch";
-            Update.end(false);
+            abortUpdateIfRunning();
             return;
         }
         if (!Update.end(true)) {
             uploadErr = Update.getErrorString();
+            return;
         }
+        uploadCompleted = true;
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
         uploadErr = "Upload aborted";
-        if (Update.isRunning()) Update.end(false);
+        abortUpdateIfRunning();
     }
 }
 
@@ -117,10 +240,10 @@ void setup() {
     WiFi.setOutputPower(20.5f);
 
     char ssid[32];
-    snprintf(ssid, sizeof(ssid), "RX_OTA_BRIDGE_%04X", (uint16_t)(ESP.getChipId() & 0xFFFF));
+    snprintf(ssid, sizeof(ssid), "RX_OTA_BRIDGE_%06X", ESP.getChipId());
     WiFi.softAP(ssid);
 
-    server.collectHeaders("X-MD5", "X-FileSize");
+    server.collectHeaders("X-MD5", "X-FileSize", "X-Allow-Non-Dout");
 
     server.on("/info", HTTP_GET, handleInfo);
     server.on("/update", HTTP_POST, handleUpdateFinish, handleUpdateUpload);
