@@ -749,6 +749,9 @@ function Clear-BssidFailure([string]$bssid) {
 
 # 6. Wi-Fi & HTTP helpers
 function Ensure-WlanProfile([string]$ssid, [string]$pass) {
+    # Delete any pre-existing profile (user or all-users scope) to avoid scope overwrite errors
+    Remove-WlanProfile $ssid
+
     # Keep transient netsh XML in system temp (avoids non-ASCII project path issues with netsh)
     $xmlPath = Join-Path ([IO.Path]::GetTempPath()) ("ota_bridge_profile_{0}.xml" -f $PID)
     $eSsid = [Security.SecurityElement]::Escape($ssid)
@@ -776,6 +779,12 @@ function Ensure-WlanProfile([string]$ssid, [string]$pass) {
         $args = @("wlan", "add", "profile", "filename=$xmlPath", "user=current")
         if ($Interface) { $args += "interface=$Interface" }
         $res = Invoke-Native -FilePath "netsh.exe" -Arguments $args
+        if ($res.ExitCode -ne 0) {
+            # Fallback to default profile scope if current-user scope is blocked
+            $fallbackArgs = @("wlan", "add", "profile", "filename=$xmlPath")
+            if ($Interface) { $fallbackArgs += "interface=$Interface" }
+            $res = Invoke-Native -FilePath "netsh.exe" -Arguments $fallbackArgs
+        }
         if ($res.ExitCode -ne 0) {
             Write-Host "[WIFI] Failed to add profile for '$ssid': $($res.Output.Trim())" -ForegroundColor Red
             return $false
@@ -861,7 +870,7 @@ function Get-VisibleNetworks {
     $curBssid = $null
     $curSignal = 0
 
-    $openRegex = ':\s*(Open|Відкрита|Открытая|Offen|Otwarte|Ouvert|Abierta|Aperta|Openbaar|Öppen|Åben|Åpen|Avoin)\s*$'
+    $openRegex = ':\s*(Open|\u0412\u0456\u0434\u043A\u0440\u0438\u0442\u0430|\u041E\u0442\u043A\u0440\u044B\u0442\u0430\u044F|Offen|Otwarte|Ouvert|Abierta|Aperta|Openbaar|\u00D6ppen|\u00C5ben|\u00C5pen|Avoin)\s*$'
 
     foreach ($line in $res.Lines) {
         if ($line -match '^\s*SSID\s+\d+\s*:\s*(.*)$') {
@@ -1024,15 +1033,19 @@ function Invoke-PostFlashVerify {
     param(
         [string]$BridgeSsid,
         [string]$ExpectedBssid,
+        [string]$BridgeIp,
         [string]$VerifyIp,
         [ref]$VerifyPasswordRef,
         [int]$TimeoutSec,
         [bool]$AllowPrompt
     )
 
-    Write-Host "[VERIFY] Waiting up to ${TimeoutSec}s for flashed receiver ($ExpectedBssid) Wi-Fi AP (press 'S' to skip)..." -ForegroundColor Cyan
+    Write-Host "[VERIFY] Waiting up to ${TimeoutSec}s for flashed receiver ($ExpectedBssid) to boot Wi-Fi and answer HTTP ${VerifyIp} (press 'S' to skip)..." -ForegroundColor Cyan
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $bootedNet = $null
+    $sawBridge = $false
+    $lastSsid = ""
+    $promptedPassword = $false
+    $connectFails = 0
 
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
         if (Test-Hotkey ([ConsoleKey]::S)) {
@@ -1042,67 +1055,74 @@ function Invoke-PostFlashVerify {
 
         $scanNets = @(Get-VisibleNetworks)
 
-        # If the old bridge AP is still up, eboot did not switch to the new firmware
+        # Prefer any non-bridge AP on the same BSSID (Windows keeps old bridge AP in BSS cache for 30-60s)
+        $bootedNet = $scanNets | Where-Object { $_.BSSID -eq $ExpectedBssid -and $_.SSID -ne $BridgeSsid } | Select-Object -First 1
         $stillBridge = $scanNets | Where-Object { $_.SSID -eq $BridgeSsid -and $_.BSSID -eq $ExpectedBssid } | Select-Object -First 1
-        if ($stillBridge) {
-            Write-Host "`n[VERIFY] FAIL: Bridge AP '$BridgeSsid' ($ExpectedBssid) is still broadcasting!" -ForegroundColor Red
-            return [PSCustomObject]@{ Status = "STILL_BRIDGE"; Ssid = $BridgeSsid; Summary = "bridge still active after flash" }
+        if ($stillBridge) { $sawBridge = $true }
+
+        if ($bootedNet) {
+            $vSsid = $bootedNet.SSID
+            $lastSsid = $vSsid
+            $vPass = if ($bootedNet.IsOpen) { "" } else { $VerifyPasswordRef.Value }
+            $elapsed = [int]$sw.Elapsed.TotalSeconds
+            Write-Host "`n[VERIFY] Trying booted AP '$vSsid' ($ExpectedBssid, $($bootedNet.Signal)%, open=$($bootedNet.IsOpen)) at ${elapsed}s..." -ForegroundColor Cyan
+
+            try {
+                $conn = Connect-Ssid $vSsid $vPass $VerifyIp 12
+                if ($conn.Connected) {
+                    $alive = Test-ElrsBoardAlive $VerifyIp
+                    if ($alive.Alive) {
+                        Write-Host "[VERIFY] ELRS ALIVE! AP='$vSsid' | $($alive.Endpoint) HTTP $($alive.HttpCode) | $($alive.Summary)" -ForegroundColor Green
+                        return [PSCustomObject]@{ Status = "OK"; Ssid = $vSsid; Summary = $alive.Summary }
+                    }
+                    Write-Host "[VERIFY] Connected to '$vSsid' but HTTP check failed ($($alive.Summary)); retrying..." -ForegroundColor DarkYellow
+                } else {
+                    $connectFails++
+                    Write-Host "[VERIFY] '$vSsid' not reachable yet (stale cache or still booting)..." -ForegroundColor DarkGray
+                    if ((-not $bootedNet.IsOpen) -and $AllowPrompt -and (-not $promptedPassword) -and ($connectFails -ge 2)) {
+                        $promptedPassword = $true
+                        Write-Host "[VERIFY] Still cannot connect to '$vSsid' with current password." -ForegroundColor Yellow
+                        $newPw = Read-Host "Enter Wi-Fi password for flashed AP '$vSsid' [Enter = keep retrying current password]"
+                        if (-not [string]::IsNullOrEmpty($newPw)) {
+                            $VerifyPasswordRef.Value = $newPw
+                        }
+                    }
+                }
+            } finally {
+                Disconnect-Wlan
+                Remove-WlanProfile $vSsid
+            }
+        } else {
+            $elapsed = [int]$sw.Elapsed.TotalSeconds
+            Write-Host -NoNewline "`r[VERIFY] Waiting for receiver Wi-Fi ($ExpectedBssid)... ${elapsed}s / ${TimeoutSec}s   " -ForegroundColor Gray
         }
 
-        # Match the newly booted receiver by exact BSSID (new SSID != bridge SSID)
-        $bootedNet = $scanNets | Where-Object { $_.BSSID -eq $ExpectedBssid -and $_.SSID -ne $BridgeSsid } | Select-Object -First 1
-        if ($bootedNet) { break }
-
-        $elapsed = [int]$sw.Elapsed.TotalSeconds
-        Write-Host -NoNewline "`r[VERIFY] Waiting for receiver Wi-Fi ($ExpectedBssid)... ${elapsed}s / ${TimeoutSec}s   " -ForegroundColor Gray
-        Start-Sleep -Seconds 1
+        Start-Sleep -Seconds 2
     }
     Write-Host ""
 
-    if (-not $bootedNet) {
-        Write-Host "[VERIFY] TIMEOUT: Receiver ($ExpectedBssid) Wi-Fi AP did not appear within ${TimeoutSec}s." -ForegroundColor Red
-        return [PSCustomObject]@{ Status = "TIMEOUT"; Ssid = ""; Summary = "no Wi-Fi AP within ${TimeoutSec}s" }
-    }
-
-    $vSsid = $bootedNet.SSID
-    $vPass = if ($bootedNet.IsOpen) { "" } else { $VerifyPasswordRef.Value }
-    Write-Host "[VERIFY] Found booted AP '$vSsid' ($ExpectedBssid, $($bootedNet.Signal)%, open=$($bootedNet.IsOpen)) -> connecting..." -ForegroundColor Cyan
-
-    for ($attempt = 1; $attempt -le 2; $attempt++) {
+    # Only after timeout, actively probe bridge AP to confirm if it is genuinely still alive (not stale cache)
+    if ($sawBridge) {
+        Write-Host "[VERIFY] Probing '$BridgeSsid' at ${BridgeIp}:80 to check if bridge is still active..." -ForegroundColor DarkYellow
         try {
-            $conn = Connect-Ssid $vSsid $vPass $VerifyIp 20
-            if (-not $conn.Connected) {
-                if ($attempt -eq 1 -and (-not $bootedNet.IsOpen) -and $AllowPrompt) {
-                    Write-Host "[VERIFY] Could not connect to '$vSsid' at ${VerifyIp}:80 with current password." -ForegroundColor Yellow
-                    $newPw = Read-Host "Enter Wi-Fi password for flashed AP '$vSsid' [Enter = abort verify]"
-                    if (-not [string]::IsNullOrEmpty($newPw)) {
-                        $vPass = $newPw
-                        continue
-                    }
-                }
-                Write-Host "[VERIFY] FAIL: Connected AP '$vSsid' did not answer on ${VerifyIp}:80." -ForegroundColor Red
-                return [PSCustomObject]@{ Status = "CONNECT_FAIL"; Ssid = $vSsid; Summary = "cannot reach ${VerifyIp}:80" }
+            $bConn = Connect-Ssid $BridgeSsid "" $BridgeIp 10
+            if ($bConn.Connected) {
+                Write-Host "[VERIFY] FAIL: Bridge AP '$BridgeSsid' ($ExpectedBssid) is still alive after flash!" -ForegroundColor Red
+                return [PSCustomObject]@{ Status = "STILL_BRIDGE"; Ssid = $BridgeSsid; Summary = "bridge still active after flash" }
             }
-
-            if (-not $bootedNet.IsOpen -and $vPass -ne $VerifyPasswordRef.Value) {
-                $VerifyPasswordRef.Value = $vPass
-            }
-
-            $alive = Test-ElrsBoardAlive $VerifyIp
-            if ($alive.Alive) {
-                Write-Host "[VERIFY] ELRS ALIVE! AP='$vSsid' | $($alive.Endpoint) HTTP $($alive.HttpCode) | $($alive.Summary)" -ForegroundColor Green
-                return [PSCustomObject]@{ Status = "OK"; Ssid = $vSsid; Summary = $alive.Summary }
-            }
-
-            Write-Host "[VERIFY] FAIL: Connected to '$vSsid' but HTTP health check failed ($($alive.Summary))." -ForegroundColor Red
-            return [PSCustomObject]@{ Status = "HTTP_FAIL"; Ssid = $vSsid; Summary = $alive.Summary }
         } finally {
             Disconnect-Wlan
-            Remove-WlanProfile $vSsid
+            Remove-WlanProfile $BridgeSsid
         }
     }
 
-    return [PSCustomObject]@{ Status = "CONNECT_FAIL"; Ssid = $vSsid; Summary = "connection failed" }
+    if ($lastSsid) {
+        Write-Host "[VERIFY] TIMEOUT: Saw '$lastSsid' ($ExpectedBssid) but could not reach HTTP ${VerifyIp} within ${TimeoutSec}s." -ForegroundColor Red
+        return [PSCustomObject]@{ Status = "CONNECT_FAIL"; Ssid = $lastSsid; Summary = "could not reach HTTP ${VerifyIp} within ${TimeoutSec}s" }
+    }
+
+    Write-Host "[VERIFY] TIMEOUT: Receiver ($ExpectedBssid) Wi-Fi AP did not appear within ${TimeoutSec}s." -ForegroundColor Red
+    return [PSCustomObject]@{ Status = "TIMEOUT"; Ssid = ""; Summary = "no Wi-Fi AP within ${TimeoutSec}s" }
 }
 
 # 7. Conveyor loop
@@ -1245,7 +1265,7 @@ try {
                 if ($upCall.ExitCode -eq 0 -and $parsed.HttpCode -eq 200 -and $parsed.Body -match "^OK$") {
                     $uploadSucceeded = $true
                 } else {
-                    Write-Host "[STAGE 2] Upload/MD5 failed (curl=$($upCall.ExitCode), HTTP=$($parsed.HttpCode)) — bridge stays alive." -ForegroundColor Red
+                    Write-Host "[STAGE 2] Upload/MD5 failed (curl=$($upCall.ExitCode), HTTP=$($parsed.HttpCode)) - bridge stays alive." -ForegroundColor Red
                     Register-BssidFailure $bBssid "stage2 upload failed"
                     try { [console]::Beep(400, 400) } catch {}
                 }
@@ -1266,20 +1286,12 @@ try {
                 # STAGE 3: Post-flash alive verification (connect to newly booted ELRS AP & check HTTP)
                 $verifyResult = $null
                 if ($SkipVerify) {
-                    $postNets = @(Get-VisibleNetworks)
-                    $stillBridge = $postNets | Where-Object { $_.SSID -eq $bSsid -and $_.BSSID -eq $bBssid } | Select-Object -First 1
-                    if ($stillBridge) {
-                        Write-Host "[WARN] Bridge AP '$bSsid' ($bBssid) is still broadcasting after wait! Not marking as flashed." -ForegroundColor Red
-                        Register-BssidFailure $bBssid "bridge still present after flash"
-                        try { [console]::Beep(400, 500) } catch {}
-                        Start-Sleep -Seconds 2
-                        continue
-                    }
                     $verifyResult = [PSCustomObject]@{ Status = "SKIPPED"; Ssid = ""; Summary = "verify skipped" }
                 } else {
                     $verifyResult = Invoke-PostFlashVerify `
                         -BridgeSsid $bSsid `
                         -ExpectedBssid $bBssid `
+                        -BridgeIp $Stage2Ip `
                         -VerifyIp $VerifyIp `
                         -VerifyPasswordRef ([ref]$activeVerifyPass) `
                         -TimeoutSec $VerifyTimeoutSec `
