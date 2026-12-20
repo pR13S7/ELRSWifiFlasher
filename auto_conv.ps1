@@ -235,7 +235,7 @@ function Get-VisibleNetworks {
             $curOpen = $false
             $curBssid = $null
             $curSignal = 0
-        } elseif ($line -match ':\s*(Open|Відкрита|Открытая)\s*$') {
+        } elseif ($line -match ':\s*(Open|\u0412\u0456\u0434\u043A\u0440\u0438\u0442\u0430|\u041E\u0442\u043A\u0440\u044B\u0442\u0430\u044F)\s*$') {
             $curOpen = $true
         } elseif ($line -match '^\s*BSSID\s+\d+\s*:\s*([0-9a-fA-F:]{17})') {
             if ($curSsid -and $curBssid) {
@@ -333,7 +333,7 @@ while ($true) {
             try { [console]::Beep(1000, 180); [console]::Beep(1500, 320) } catch {}
             Start-Sleep -Seconds 2
         } else {
-            Write-Host "[STAGE 2] Upload/MD5 failed — bridge stays alive, retrying..." -ForegroundColor Red
+            Write-Host "[STAGE 2] Upload/MD5 failed - bridge stays alive, retrying..." -ForegroundColor Red
             try { [console]::Beep(400, 400) } catch {}
             Start-Sleep -Seconds 2
         }
