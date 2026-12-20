@@ -92,11 +92,11 @@ flowchart TD
 flowchart LR
     SRC["src/main.cpp\nsrc/board_config.h"] --> PIO["platformio.ini\n(esp8285 / esp32 / esp32c3 / esp32s3)"]
     PIO --> EXP["scripts/export_firmware.py"]
-    EXP --> BR["firmware/<chip>/bridge/\nota_bridge.bin + .bin.gz"]
-    TGT["firmware/<chip>/targets/\n*.bin (user firmwares)"] --> CONV["auto_conv.ps1"]
+    EXP --> BR["firmware/{chip}/bridge/\nota_bridge.bin + .bin.gz"]
+    TGT["firmware/{chip}/targets/\n*.bin (user firmwares)"] --> CONV["auto_conv.ps1"]
     BR --> CONV
     CFG["chips.json\n(per-chip rules & limits)"] --> CONV
-    CONV --> LOG["logs/<chip>/\nflashed_log.txt + flashed_bssids.txt"]
+    CONV --> LOG["logs/{chip}/\nflashed_log.txt + flashed_bssids.txt"]
 ```
 
 ## Project Structure
