@@ -5,3 +5,4 @@ firmware/*/bridge/*
 !firmware/*/bridge/.gitkeep
 firmware/*/targets/*
 !firmware/*/targets/.gitkeep
+/fc_flash.cfg

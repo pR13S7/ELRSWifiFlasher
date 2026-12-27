@@ -255,3 +255,59 @@ Stop the conveyor at any time with `Ctrl+C`.
 - **Stage 1 `/forceupdate` bypass:** Stage 1 automatically confirms ExpressLRS target-mismatch prompts. Use `-ScanOnly` first to verify `-SourcePattern` and `-IgnorePattern`.
 - **DOUT safety check (ESP8285):** Non-DOUT target images are blocked by default. Recompile for DOUT rather than using `-ForceNonDout` unless your hardware requires another flash mode.
 - **Re-flashing a receiver:** Pass `-AllowReflash` or remove the receiver's BSSID from `logs\<chip>\flashed_bssids.txt`.
+
+## FC Flasher (`fc_flash.ps1`)
+
+A separate single-file script that takes a flight controller in **STM32/AT32 DFU boot mode** all the way to a configured quad:
+
+1. Flash firmware (`.hex` or `.bin`) with `dfu-util` (full chip erase by default).
+2. Wait for the Betaflight USB COM port (checks that the FC is a regular openable Betaflight VCP device, not stuck in STM32/AT32 DFU bootloader mode; prompts to unplug and re-plug the USB cable if needed), replay a **Betaflight dump / `diff all`** through the CLI, `save`.
+3. Replay an **OSD CLI** file, `save`.
+4. **Calibrate the accelerometer** automatically over MSP (`MSP_ACC_CALIBRATION`) and report the resulting roll/pitch.
+
+Prerequisites: `scoop install dfu-util`, a WinUSB driver for the `STM32 BOOTLOADER` device (the one Betaflight Configurator uses), and Betaflight Configurator closed. Keep the FC flat and still when the script reaches the calibration step.
+
+```powershell
+# fully pre-configured
+.\fc_flash.ps1 -Firmware "C:\fw\betaflight_4.5.4_STM32H743_MATEKH743.hex" -Dump ".\dump.txt" -OsdCli ".\osd.txt"
+
+# pick files via dialogs, flash several FCs in a row
+.\fc_flash.ps1 -Loop
+
+# already flashed FC: only dump + OSD + calibration
+.\fc_flash.ps1 -SkipFlash -Dump ".\dump.txt" -OsdCli ".\osd.txt"
+
+# show what would happen without touching hardware
+.\fc_flash.ps1 -Firmware fw.hex -Dump dump.txt -DryRun -NoDialogs
+```
+
+### Config file (`fc_flash.cfg`)
+
+Copy [fc_flash.cfg.example](fc_flash.cfg.example) to `fc_flash.cfg` (gitignored) to pre-define paths and options next to the script (`-Config <file>` loads another one, `-Config none` ignores it). Uncomment a line and set a value to fix it; leave it commented (or empty) and the script opens a file picker **only for that path** when run interactively. `Dump = none` / `OsdCli = none` skips that stage without a dialog. Relative paths are resolved from the config file's folder. Precedence: **command line > `fc_flash.cfg` > file dialog**.
+
+```ini
+Firmware = ..\MILBETA_v218.2\v218 - 454\betaflight_4.5.4_STM32H743_MATEKH743.hex
+# Dump   = ..\betaflight backups\gen_cherry_stock.txt   <- commented: you will be asked to pick it
+OsdCli   = ..\betaflight backups\osd.txt
+```
+
+Cancel on the dump/OSD dialog = skip that stage.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `-Firmware` | *(dialog)* | `.hex` or `.bin` firmware |
+| `-Dump` / `-OsdCli` | *(dialog)* | CLI text files; `save`/`exit`/comments are filtered, `save` is sent once at the end |
+| `-DfuUtil` | auto | Path to `dfu-util.exe` (script dir, `tools\`, `PATH`, Scoop) |
+| `-BinAddress` | `0x08000000` | Flash address for raw `.bin` input |
+| `-ComPort` | auto | Force a COM port |
+| `-NoFullErase` | off | Disable full chip erase (`:mass-erase:force`) |
+| `-SkipFlash` | off | Skip DFU flashing |
+| `-SkipAccCalib` | off | Skip accelerometer calibration |
+| `-PromptBeforeCalib` | off | Ask for Enter before calibrating |
+| `-NoDialogs` | off | Never open file pickers |
+| `-Loop` | off | Repeat for the next FC |
+| `-DryRun` | off | Print the plan only |
+| `-DfuWaitSec` / `-PortWaitSec` / `-ReplugWaitSec` / `-CmdTimeoutMs` | `120` / `35` / `120` / `3000` | Timeouts |
+| `-LogsDir` | `.\logs` | Where `fc_flash_<timestamp>.log` is written |
+
+Run with `powershell -ExecutionPolicy Bypass -File .\fc_flash.ps1 ...` if script execution is restricted. If the dump was taken from a different target/version than the flashed firmware, the script warns and lists every `###ERROR` line in the summary and log.

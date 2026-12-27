@@ -1,0 +1,43 @@
+# fc_flash.cfg.example - template configuration for fc_flash.ps1
+#
+# Copy this file to fc_flash.cfg (in the same folder as fc_flash.ps1) and edit it.
+# fc_flash.cfg is gitignored so your local paths stay private.
+#
+# HOW IT WORKS
+#   * Uncomment a line (remove the leading '#') and set a value to pre-configure it:
+#         Firmware = C:\fw\betaflight_4.5.4_STM32F405_TARGET.hex
+#   * Leave a line commented out (or empty) and the script will prompt with a
+#     file-picker dialog when run interactively.
+#   * Dump = none   or   OsdCli = none   skips that stage without any dialog.
+#   * Paths can be absolute or relative to this file's folder. Quotes are optional.
+#   * Precedence:  command-line parameter  >  fc_flash.cfg  >  file dialog
+#   * Use -Config <file> to load another config, or -Config none to ignore fc_flash.cfg.
+#   * Lines starting with '#' or ';' are comments.
+
+# ---- Files -----------------------------------------------------------------
+# Firmware = ..\firmware\betaflight_4.5.4_STM32F405_TARGET.hex
+# Dump     = ..\backups\diff_all.txt
+# OsdCli   = ..\backups\osd.txt
+
+# ---- Tools / hardware ------------------------------------------------------
+# DfuUtil    = C:\Users\you\scoop\shims\dfu-util.exe
+# BinAddress = 0x08000000
+# ComPort    = COM7
+# LogsDir    = logs
+
+# ---- Timeouts --------------------------------------------------------------
+# DfuWaitSec     = 120
+# PortWaitSec    = 35
+# ReplugWaitSec  = 120
+# CmdTimeoutMs   = 3000
+# AccSettleSec   = 2
+# AccCalibWaitMs = 2500
+
+# ---- Options (true/false) --------------------------------------------------
+# NoFullErase       = false
+# SkipFlash         = false
+# SkipAccCalib      = false
+# PromptBeforeCalib = false
+# NoDialogs         = false
+# Loop              = false
+# DryRun            = false
