@@ -10,18 +10,59 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate chips.json and pure-ASCII CP1251 PowerShell 5.1 syntax
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate chips.json and platformio.ini cross-check
         shell: powershell
         run: |
-          $null = Get-Content -Raw ".\chips.json" | ConvertFrom-Json
-          $bytes = [IO.File]::ReadAllBytes((Resolve-Path ".\auto_conv.ps1").Path)
-          $nonAscii = @($bytes | Where-Object { $_ -gt 127 })
-          if ($nonAscii.Count -gt 0) { throw "auto_conv.ps1 contains $($nonAscii.Count) non-ASCII bytes!" }
-          $text = [Text.Encoding]::GetEncoding(1251).GetString($bytes)
-          $errors = $null; $tokens = $null
-          [void][System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
-          if ($errors.Count -gt 0) { $errors | Format-List; exit 1 }
-          Write-Host "auto_conv.ps1 OK (0 non-ASCII bytes, $($tokens.Count) tokens)"
+          $cat = Get-Content -Raw ".\chips.json" | ConvertFrom-Json
+          if (-not $cat.defaultChip) { throw "chips.json missing defaultChip" }
+          $pioIni = Get-Content -Raw ".\platformio.ini"
+          $reqFields = @("label", "pioEnv", "requireDout", "stage1Format", "maxBridgeRawBytes", "maxBridgeGzBytes", "maxTargetBytes", "stage1WaitSec", "ebootWaitSec", "sourcePattern", "stage1Ip", "stage2Ip")
+          $chipProps = @($cat.chips.PSObject.Properties)
+          if ($chipProps.Count -eq 0) { throw "chips.json has no chips" }
+          foreach ($p in $chipProps) {
+            $name = $p.Name
+            $cfg = $p.Value
+            foreach ($f in $reqFields) {
+              if ($cfg.PSObject.Properties.Name -notcontains $f) { throw "chips.json chip '$name' missing field '$f'" }
+            }
+            $envHeader = "\[env:$([regex]::Escape([string]$cfg.pioEnv))\]"
+            if ($pioIni -notmatch "(?m)^$envHeader\s*$") {
+              throw "chips.json chip '$name' references pioEnv '$($cfg.pioEnv)' missing from platformio.ini"
+            }
+          }
+          Write-Host "chips.json OK ($($chipProps.Count) chips verified against platformio.ini)"
+      - name: Validate pure-ASCII CP1251 PowerShell 5.1 syntax
+        shell: powershell
+        run: |
+          $psFiles = @(
+            ".\auto_conv.ps1",
+            ".\fc_flash.ps1",
+            ".\tests\Run-Tests.ps1"
+          ) + @(Get-ChildItem -Path ".\tests" -Filter "*.Tests.ps1" -File | ForEach-Object { $_.FullName })
+          foreach ($f in $psFiles) {
+            $resolved = (Resolve-Path -LiteralPath $f).Path
+            $bytes = [IO.File]::ReadAllBytes($resolved)
+            $nonAscii = @($bytes | Where-Object { $_ -gt 127 })
+            if ($nonAscii.Count -gt 0) { throw "$f contains $($nonAscii.Count) non-ASCII bytes!" }
+            $text = [Text.Encoding]::GetEncoding(1251).GetString($bytes)
+            $errors = $null; $tokens = $null
+            [void][System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { $errors | Format-List; throw "Syntax errors in $f" }
+            Write-Host "$f OK (0 non-ASCII bytes, $($tokens.Count) tokens)"
+          }
+      - name: Run PowerShell 5.1 unit tests
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
+      - name: Run Python compile and unit tests
+        shell: powershell
+        run: |
+          python -m py_compile scripts/export_firmware.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   firmware-build:
     runs-on: ubuntu-latest
@@ -37,14 +78,18 @@ jobs:
         run: pip install platformio
       - name: Build bridge firmware (${{ matrix.env }})
         run: pio run -e ${{ matrix.env }}
-      - name: Check ESP8285 OTA size budget
-        if: matrix.env == 'esp8285'
+      - name: Check OTA size budget (${{ matrix.env }})
         run: |
           python -c "
-          import os
-          raw = os.path.getsize('firmware/esp8285/bridge/ota_bridge.bin')
-          gz = os.path.getsize('firmware/esp8285/bridge/ota_bridge.bin.gz')
-          print(f'ESP8285 bridge sizes: raw={raw} B, gz={gz} B')
-          assert raw <= 360000, f'raw too large: {raw}'
-          assert gz <= 280000, f'gz too large: {gz}'
+          import json, os
+          env = '${{ matrix.env }}'
+          with open('chips.json', 'r', encoding='utf-8') as f:
+              cfg = json.load(f)['chips'][env]
+          raw = os.path.getsize(f'firmware/{env}/bridge/ota_bridge.bin')
+          gz = os.path.getsize(f'firmware/{env}/bridge/ota_bridge.bin.gz')
+          max_raw = int(cfg['maxBridgeRawBytes'])
+          max_gz = int(cfg['maxBridgeGzBytes'])
+          print(f'{env} bridge sizes: raw={raw} B (max {max_raw}), gz={gz} B (max {max_gz})')
+          assert raw <= max_raw, f'{env} raw too large: {raw} > {max_raw}'
+          assert gz <= max_gz, f'{env} gz too large: {gz} > {max_gz}'
           "

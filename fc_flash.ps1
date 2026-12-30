@@ -206,6 +206,15 @@ function Apply-FlashConfig {
     return [PSCustomObject]@{ Applied = $applied.ToArray(); Overridden = $overridden.ToArray() }
 }
 
+function Resolve-LogsDir {
+    param([string]$LogsDirValue, [string]$ScriptRoot, [string]$CfgBase = "", [bool]$FromCli = $false)
+    if (-not $LogsDirValue) { return (Join-Path $ScriptRoot 'logs') }
+    if ($CfgBase -and (-not $FromCli) -and (-not [System.IO.Path]::IsPathRooted($LogsDirValue))) {
+        return (Join-Path $CfgBase $LogsDirValue)
+    }
+    return $LogsDirValue
+}
+
 function Find-DfuUtil {
     param([string]$ExplicitPath = "", [string]$ScriptRoot = "")
     if ($ExplicitPath) {
@@ -274,9 +283,11 @@ function Read-IntelHex {
         } elseif ($type -eq 1) {
             break
         } elseif ($type -eq 2) {
+            if ($len -ne 2) { throw "Intel HEX line ${lineNo}: record type 2 must have 2 data bytes (got $len)" }
             $seg16 = (([int]$b[4]) -shl 8) -bor ([int]$b[5])
             $upper = [uint64]$seg16 * [uint64]16
         } elseif ($type -eq 4) {
+            if ($len -ne 2) { throw "Intel HEX line ${lineNo}: record type 4 must have 2 data bytes (got $len)" }
             $lin16 = (([int]$b[4]) -shl 8) -bor ([int]$b[5])
             $upper = [uint64]$lin16 * [uint64]65536
         } elseif ($type -eq 3 -or $type -eq 5) {
@@ -325,6 +336,7 @@ function Prepare-FirmwareSegments {
         return (Read-IntelHex -Path $FirmwarePath)
     } elseif ($ext -eq '.bin') {
         $bytes = [System.IO.File]::ReadAllBytes($FirmwarePath)
+        if ($bytes.Length -eq 0) { throw "Firmware .bin file is empty: $FirmwarePath" }
         $addr = [Convert]::ToUInt64($BinAddress.Trim().Replace('0x', '').Replace('0X', ''), 16)
         return (New-Segment -Address $addr -Data $bytes)
     }
@@ -532,6 +544,46 @@ function Test-SerialPortOpenable {
     }
 }
 
+function Select-BetaflightPortCandidate {
+    param(
+        [string]$ExplicitPort = "",
+        [string[]]$PresentPorts = @(),
+        [string[]]$VcpPorts = @(),
+        [string[]]$BaselinePorts = @(),
+        [bool]$AfterFlash = $false,
+        [bool]$WaitForDisconnectFirst = $false,
+        [string]$LastPort = ""
+    )
+    if ($ExplicitPort) {
+        if ($PresentPorts -contains $ExplicitPort) { return $ExplicitPort }
+        return ""
+    }
+    if ($PresentPorts.Count -eq 0) { return "" }
+
+    $presentVcp = @($VcpPorts | Where-Object { $PresentPorts -contains $_ })
+    $effectiveBaseline = if ($WaitForDisconnectFirst -and $LastPort) {
+        @($BaselinePorts | Where-Object { $_ -ne $LastPort })
+    } else {
+        @($BaselinePorts)
+    }
+    $newVcp = @($presentVcp | Where-Object { $effectiveBaseline -notcontains $_ })
+    $newAny = @($PresentPorts | Where-Object { $effectiveBaseline -notcontains $_ })
+
+    if ($AfterFlash -or $WaitForDisconnectFirst) {
+        if ($newVcp.Count -gt 0) { return $newVcp[0] }
+        if ($newAny.Count -gt 0) { return $newAny[0] }
+        return ""
+    }
+
+    if ($presentVcp.Count -eq 1) { return $presentVcp[0] }
+    if ($presentVcp.Count -gt 1) {
+        throw ("Multiple Betaflight/STM32 VCP COM ports detected ({0}). Specify -ComPort <COMx> to select the target flight controller." -f ($presentVcp -join ', '))
+    }
+    if ($newVcp.Count -gt 0) { return $newVcp[0] }
+    if ($newAny.Count -gt 0) { return $newAny[0] }
+    return ""
+}
+
 function Wait-BetaflightPort {
     param(
         [string]$ExplicitPort = "",
@@ -642,17 +694,9 @@ function Wait-BetaflightPort {
             continue
         }
 
-        $found = ""
-        if ($ExplicitPort) {
-            if ($present -contains $ExplicitPort) { $found = $ExplicitPort }
-        } elseif ($present.Count -gt 0) {
-            $vcp    = @(Get-VcpPortNames | Where-Object { $present -contains $_ })
-            $newVcp = @($vcp | Where-Object { $BaselinePorts -notcontains $_ })
-            $newAny = @($present | Where-Object { $BaselinePorts -notcontains $_ })
-            if ($newVcp.Count -gt 0) { $found = $newVcp[0] }
-            elseif ($vcp.Count -gt 0) { $found = $vcp[0] }
-            elseif ($newAny.Count -gt 0) { $found = $newAny[0] }
-        }
+        $vcp = if (-not $ExplicitPort -and $present.Count -gt 0) { @(Get-VcpPortNames) } else { @() }
+        $found = Select-BetaflightPortCandidate -ExplicitPort $ExplicitPort -PresentPorts $present -VcpPorts $vcp `
+            -BaselinePorts $BaselinePorts -AfterFlash $AfterFlash -WaitForDisconnectFirst $WaitForDisconnectFirst -LastPort $script:LastPort
 
         $dfuPresent = if (-not $found) { [bool](Test-DfuDevicePresent) } else { $false }
 
@@ -798,7 +842,7 @@ function Get-CliCommands {
         $t = ([string]$l).Trim()
         if ($t.Length -eq 0) { continue }
         if ($t.StartsWith('#')) { continue }
-        if ($t -match '^(save|exit)$') { continue }
+        if ($t -match '^(save|exit)(\s*#.*)?$') { continue }
         $out.Add($t)
     }
     return $out.ToArray()
@@ -810,13 +854,21 @@ function Read-CliResponse {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $timedOut = $true
     while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        if (($Port.PSObject.Properties.Name -contains 'IsOpen') -and (-not $Port.IsOpen)) {
+            throw (New-Object System.IO.IOException "Serial port is closed")
+        }
         $s = ""
-        try { $s = $Port.ReadExisting() } catch { }
+        try {
+            $s = $Port.ReadExisting()
+        } catch [System.TimeoutException] {
+            $s = ""
+        }
         if ($s -and $s.Length -gt 0) {
             [void]$sb.Append($s)
         } else {
             if ($WaitPrompt -and $sb.Length -ge 2) {
-                if ($sb.ToString().EndsWith("# ")) {
+                $cur = $sb.ToString()
+                if ($cur -eq '# ' -or $cur.EndsWith("`n# ") -or $cur.EndsWith("`r# ")) {
                     Start-Sleep -Milliseconds 40
                     if ($Port.BytesToRead -eq 0) { $timedOut = $false; break }
                 }
@@ -886,7 +938,7 @@ function Invoke-CliScript {
             } catch {
                 $errors.Add("$cmd => connection lost: $($_.Exception.Message)")
                 Write-Log "Connection lost while sending '$cmd': $($_.Exception.Message)" 'ERROR'
-                break
+                throw
             }
             $sent++
             Write-Log ("> " + $cmd + "`r`n" + $r.Response) 'RAW'
@@ -934,24 +986,30 @@ function Parse-MspV1Response {
     param([byte[]]$Buffer)
     if ($null -eq $Buffer) { return $null }
     $total = $Buffer.Length
+    $sawIncomplete = $false
     for ($i = 0; $i -le ($total - 6); $i++) {
         if ($Buffer[$i] -ne 0x24 -or $Buffer[$i + 1] -ne 0x4D) { continue }
         $dir = [int]$Buffer[$i + 2]
         if ($dir -ne 0x3E -and $dir -ne 0x21) { continue }
         $len = [int]$Buffer[$i + 3]
-        if ($total -lt ($i + 6 + $len)) { return $null }
+        if ($total -lt ($i + 6 + $len)) {
+            $sawIncomplete = $true
+            continue
+        }
         $cmd = [int]$Buffer[$i + 4]
         $payload = New-Object byte[] $len
         if ($len -gt 0) { [Array]::Copy($Buffer, $i + 5, $payload, 0, $len) }
         $ck = $len -bxor $cmd
         foreach ($p in $payload) { $ck = $ck -bxor [int]$p }
         $valid = ((($ck -band 0xFF) -eq [int]$Buffer[$i + 5 + $len]))
+        if ($sawIncomplete -and (-not $valid)) { continue }
         return [PSCustomObject]@{
             IsError       = ($dir -eq 0x21)
             CommandId     = [byte]$cmd
             Payload       = $payload
             ChecksumValid = $valid
             ConsumedBytes = ($i + 6 + $len)
+            HeaderOffset  = $i
         }
     }
     return $null
@@ -968,10 +1026,22 @@ function Invoke-MspRequest {
         $n = $Port.BytesToRead
         if ($n -gt 0) {
             $chunk = New-Object byte[] $n
-            [void]$Port.Read($chunk, 0, $n)
-            $buf.AddRange($chunk)
-            $resp = Parse-MspV1Response -Buffer $buf.ToArray()
-            if ($null -ne $resp) {
+            $read = $Port.Read($chunk, 0, $n)
+            if ($read -eq $n) {
+                $buf.AddRange($chunk)
+            } elseif ($read -gt 0) {
+                $part = New-Object byte[] $read
+                [Array]::Copy($chunk, 0, $part, 0, $read)
+                $buf.AddRange($part)
+            }
+            while ($buf.Count -ge 6) {
+                $resp = Parse-MspV1Response -Buffer $buf.ToArray()
+                if ($null -eq $resp) { break }
+                if (-not $resp.ChecksumValid) {
+                    $drop = [Math]::Min($resp.HeaderOffset + 1, $buf.Count)
+                    $buf.RemoveRange(0, $drop)
+                    continue
+                }
                 if ([int]$resp.CommandId -eq [int]$CommandId) { return $resp }
                 $buf.RemoveRange(0, [Math]::Min($resp.ConsumedBytes, $buf.Count))
             }
@@ -1075,6 +1145,7 @@ function Invoke-FcRun {
 
     if (-not $SkipFlash) {
         $alts = @(Wait-DfuDevice -DfuUtilPath $DfuPath -TimeoutSec $DfuWaitSec)
+        $baseline = @(Get-SerialPortNames)
         $plan = @(Get-DfuFlashArgs -VidPid $alts[0].VidPid -SegmentFiles $Temp.Files -AltEntries $alts -FullErase (-not $NoFullErase))
         Invoke-DfuFlash -DfuUtilPath $DfuPath -PlanItems $plan
     }
@@ -1097,6 +1168,25 @@ function Invoke-FcRun {
         $sum.Acc = Invoke-AccCalibration -PortName $port -SettleSec $AccSettleSec -CalibWaitMs $AccCalibWaitMs -PromptBeforeCalib ([bool]$PromptBeforeCalib)
     }
     return $sum
+}
+
+function Get-FcRunFailures {
+    param($Sum)
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    if ($null -eq $Sum) { return $failures.ToArray() }
+    if ($Sum.Dump) {
+        if (@($Sum.Dump.Errors).Count -gt 0) { $failures.Add("Dump had $(@($Sum.Dump.Errors).Count) CLI error(s)") }
+        if (@($Sum.Dump.TimedOut).Count -gt 0) { $failures.Add("Dump had $(@($Sum.Dump.TimedOut).Count) CLI timeout(s)") }
+    }
+    if ($Sum.Osd) {
+        if (@($Sum.Osd.Errors).Count -gt 0) { $failures.Add("OSD had $(@($Sum.Osd.Errors).Count) CLI error(s)") }
+        if (@($Sum.Osd.TimedOut).Count -gt 0) { $failures.Add("OSD had $(@($Sum.Osd.TimedOut).Count) CLI timeout(s)") }
+    }
+    if ($Sum.Acc -and $Sum.Acc.Status -eq 'failed') {
+        $msg = if ($Sum.Acc.Message) { "Accelerometer calibration failed: $($Sum.Acc.Message)" } else { "Accelerometer calibration failed" }
+        $failures.Add($msg)
+    }
+    return $failures.ToArray()
 }
 
 function Write-Summary {
@@ -1130,11 +1220,15 @@ function Invoke-Main {
         $cfgApply = Apply-FlashConfig -CfgValues $cfgInfo.Values -CliBound $script:CliBound
     }
 
-    $logDir = $LogsDir
-    if (-not $logDir) { $logDir = Join-Path $script:Root 'logs' }
-    [void](New-Item -ItemType Directory -Path $logDir -Force)
-    $script:LogFile = Join-Path $logDir ("fc_flash_{0}.log" -f (Get-Date).ToString('yyyyMMdd_HHmmss'))
-    Write-Log "fc_flash started. Log: $script:LogFile" 'INFO'
+    $logDir = Resolve-LogsDir -LogsDirValue $LogsDir -ScriptRoot $script:Root -CfgBase $cfgBase -FromCli $script:CliBound.ContainsKey('LogsDir')
+    if ($DryRun) {
+        $script:LogFile = ""
+        Write-Log "fc_flash started (dry-run, no log file)." 'INFO'
+    } else {
+        [void](New-Item -ItemType Directory -Path $logDir -Force)
+        $script:LogFile = Join-Path $logDir ("fc_flash_{0}.log" -f (Get-Date).ToString('yyyyMMdd_HHmmss'))
+        Write-Log "fc_flash started. Log: $script:LogFile" 'INFO'
+    }
     if ($cfgPath) {
         Write-Log "Config: $cfgPath" 'INFO'
         if ($cfgApply.Applied.Count -gt 0) { Write-Log ("  from config: " + ($cfgApply.Applied -join ', ')) 'INFO' }
@@ -1144,19 +1238,19 @@ function Invoke-Main {
         Write-Log "Config: (none)" 'INFO'
     }
 
+    $dirHints = @(@($cfgBase, (Join-Path $script:Root '..'), $script:Root) | Where-Object { $_ })
     $fwPath = ""
     if (-not $SkipFlash) {
         $fwPath = Resolve-InputPath -Value $Firmware -Title "Select firmware (.hex / .bin)" `
             -Filter "Firmware (*.hex;*.bin)|*.hex;*.bin|All Files (*.*)|*.*" `
-            -DirHints @((Join-Path $script:Root '..\MILBETA_v218.2'), (Join-Path $script:Root '..'), $script:Root) `
+            -DirHints $dirHints `
             -BaseDir $cfgBase
         if (-not $fwPath) { throw "No firmware selected. Pass -Firmware or use -SkipFlash." }
     }
-    $hintBackups = @((Join-Path $script:Root '..\betaflight backups'), (Join-Path $script:Root '..'), $script:Root)
     $dumpPath = Resolve-InputPath -Value $Dump -Title "Select Betaflight dump (Cancel = skip)" `
-        -Filter "Text (*.txt)|*.txt|All Files (*.*)|*.*" -DirHints $hintBackups -BaseDir $cfgBase -AllowSkipKeyword $true
+        -Filter "Text (*.txt)|*.txt|All Files (*.*)|*.*" -DirHints $dirHints -BaseDir $cfgBase -AllowSkipKeyword $true
     $osdPath = Resolve-InputPath -Value $OsdCli -Title "Select OSD CLI commands (Cancel = skip)" `
-        -Filter "Text (*.txt)|*.txt|All Files (*.*)|*.*" -DirHints $hintBackups -BaseDir $cfgBase -AllowSkipKeyword $true
+        -Filter "Text (*.txt)|*.txt|All Files (*.*)|*.*" -DirHints $dirHints -BaseDir $cfgBase -AllowSkipKeyword $true
 
     $dumpCmds = @(); $dumpHeader = ""
     if ($dumpPath) {
@@ -1222,6 +1316,10 @@ function Invoke-Main {
                 $sum = Invoke-FcRun -DfuPath $dfuPath -Temp $temp -FirmwareName $fwName -DumpCmds $dumpCmds -DumpHeader $dumpHeader `
                     -DumpName $dumpPath -OsdCmds $osdCmds -OsdName $osdPath
                 Write-Summary -Sum $sum
+                $runFailures = @(Get-FcRunFailures -Sum $sum)
+                if ($runFailures.Count -gt 0) {
+                    throw ("Run completed with failures: " + ($runFailures -join '; '))
+                }
             } catch {
                 Write-Log "FC run failed: $($_.Exception.Message)" 'ERROR'
                 if (-not $Loop) { throw }

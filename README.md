@@ -8,13 +8,9 @@ Flashing runs in three stages:
 2. **Stage 2 (Install Target Firmware):** Connects to the bridge AP, verifies chip match and available OTA space via `/info`, uploads the target `.bin` with size and MD5 verification, and waits for the flash copy to complete.
 3. **Stage 3 (Verify Alive):** Waits for the newly flashed receiver to come up on Wi-Fi (matching the same BSSID), connects to its AP, and probes `http://10.0.0.1/config` (falling back to `/`) to confirm the ELRS/MILELRS board booted and is responding before logging `OK` and marking it done.
 
-![Wi-Fi OTA Bridge & Conveyor — 3-Stage Flashing Flow](docs/images/workflow_overview.jpg)
-
 ## Why a Two-Stage Bridge Is Needed (ESP8285 1 MB Flash)
 
-On 1 MB ESP8285 receivers, the stock ExpressLRS/MILELRS image typically uses ~650 KB, leaving only ~350 KB of free OTA space — too small to upload a ~630 KB target firmware directly. Flashing the compact bridge (~307 KB raw / ~224 KB `.gz`) first frees ~708 KB of OTA space so the final target image fits cleanly with MD5 and DOUT verification.
-
-![Why Two-Stage OTA Is Needed on ESP8285 (1 MB Flash)](docs/images/flash_memory_layout.jpg)
+On 1 MB ESP8285 receivers, the stock ExpressLRS/MILELRS image typically uses ~650 KB, leaving only ~350 KB of free OTA space, too small to upload a ~630 KB target firmware directly. Flashing the compact bridge (~307 KB raw / ~224 KB `.gz`) first frees ~708 KB of OTA space so the final target image fits cleanly with MD5 and DOUT verification.
 
 ## Architecture & Flow Diagrams
 
@@ -41,7 +37,7 @@ sequenceDiagram
         Note over PC,RX: STAGE 2 — Flash Verified Target Firmware
         PC->>RX: Connect to RX_OTA_BRIDGE_XXXXXX (192.168.4.1)
         PC->>RX: GET /info
-        RX-->>PC: {"chip":"esp8285","bridgeVersion":"1.1.0","channel":1,"maxOtaSpace":...}
+        RX-->>PC: {"chip":"esp8285","bridgeVersion":"1.1.1","channel":1,"maxOtaSpace":...}
         Note over PC: Verify chip match + OTA space + DOUT (0x03)
         PC->>RX: POST /update (target.bin + X-FileSize + X-MD5)
         RX-->>PC: HTTP 200 OK -> Reboot & eboot flash copy
@@ -67,7 +63,8 @@ flowchart TD
     D -- OK --> E["Wait eboot copy"]
     E --> F["STAGE 3: Wait same BSSID\nConnect & GET /config"]
     F -- Alive --> G["Log OK + add BSSID\nto flashed_bssids.txt"]
-    F -- Fail/Timeout --> H["Log WARN + Cooldown BSSID"]
+    F -- Still Bridge --> H["Log FAIL + Cooldown BSSID"]
+    F -- Connect Fail / Timeout --> W["Log WARN + Quarantine BSSID\n(session only; press 'M' to re-flash)"]
     D -- Fail --> H
 
     B -- No --> I{"Stock or remembered\ncustom AP eligible?"}
@@ -83,6 +80,7 @@ flowchart TD
 
     G --> A
     H --> A
+    W --> A
     K --> A
 ```
 
@@ -106,15 +104,20 @@ Built bridge binaries, target firmwares, and logs are all kept inside this proje
 ```text
 ota_bridge/
 ├── auto_conv.ps1               # Single-file Windows Wi-Fi OTA conveyor
+├── fc_flash.ps1                # Single-file STM32/AT32 DFU + Betaflight CLI/MSP flasher
+├── fc_flash.cfg.example        # Template configuration for fc_flash.ps1
 ├── platformio.ini              # Shared settings + per-chip PlatformIO environments
 ├── chips.json                  # Per-chip limits, flash-mode rules, and timing profiles
 ├── scripts/
 │   └── export_firmware.py      # PlatformIO post-build hook -> firmware/<chip>/bridge/
-├── docs/
-│   └── images/                 # Architecture & ESP8285 flash layout illustrations
 ├── src/
 │   ├── board_config.h          # Chip-specific Wi-Fi (ch 1/6/11), OTA, and chip-ID helpers
 │   └── main.cpp                # Shared HTTP OTA bridge server
+├── tests/
+│   ├── Run-Tests.ps1           # Zero-dependency PowerShell 5.1 test runner
+│   ├── auto_conv.Tests.ps1     # Unit tests for auto_conv.ps1
+│   ├── fc_flash.Tests.ps1      # Unit tests for fc_flash.ps1
+│   └── test_export_firmware.py # Python unittest suite for scripts/export_firmware.py
 ├── firmware/
 │   ├── esp8285/
 │   │   ├── bridge/             # Auto-exported ota_bridge.bin & ota_bridge.bin.gz
@@ -172,10 +175,10 @@ pio run -e esp32s3
 When booted, the bridge opens an access point named `RX_OTA_BRIDGE_<6-hex-chip-id>` (default IP `192.168.4.1`):
 
 - `GET /info` — returns JSON with `chip`, `bridgeVersion`, `channel`, `chipId`, `mac`, `sketchSize`, `freeSketchSpace`, `maxOtaSpace`, and `flashSize`.
-- `POST /update` — accepts a multipart upload of a raw ESP image (`0xE9`) or, on ESP8266/ESP8285, a gzip-compressed image (`0x1F 0x8B`).
+- `POST /update` — accepts a multipart upload of a raw ESP image (`0xE9`) or, on ESP8266/ESP8285, a gzip-compressed image (`0x1F 0x8B`, blocked on DOUT-required chips unless `X-Allow-Non-Dout` is set).
   - `X-FileSize` *(optional)* — expected HTTP upload size in bytes.
-  - `X-MD5` *(optional)* — 32-character hex MD5 verified by `Updater` (decompressed image MD5 for gzip).
-  - `X-Allow-Non-Dout` *(optional)* — set to `1` to bypass the ESP8285 DOUT (`0x03`) check on raw `.bin` uploads.
+  - `X-MD5` *(optional)* — 32-character hex MD5 (case-insensitive) verified by `Updater` (decompressed image MD5 for gzip).
+  - `X-Allow-Non-Dout` *(optional)* — set to `1` or `true` (case-insensitive) to bypass the ESP8285 DOUT (`0x03`) check on raw `.bin` uploads and allow gzip uploads on DOUT-required chips.
 
 ## Requirements
 
@@ -230,8 +233,8 @@ Stop the conveyor at any time with `Ctrl+C`.
 | `-IgnorePattern` | *(empty)* | Regex excluding matching Stage 1 SSIDs |
 | `-SourcePassword` | `expresslrs` | Wi-Fi password for protected Stage 1 networks |
 | `-BridgePrefix` | `RX_OTA_BRIDGE` | SSID prefix for Stage 2 bridge networks |
-| `-Stage1Ip` | `10.0.0.1` | HTTP IP address of Stage 1 receivers |
-| `-Stage2Ip` | `192.168.4.1` | HTTP IP address of the Stage 2 bridge |
+| `-Stage1Ip` | From `chips.json` (`10.0.0.1`) | HTTP IP address of Stage 1 receivers |
+| `-Stage2Ip` | From `chips.json` (`192.168.4.1`) | HTTP IP address of the Stage 2 bridge |
 | `-VerifyIp` | Same as `-Stage1Ip` | HTTP IP address used for Stage 3 post-flash alive check |
 | `-VerifyPassword` | Same as `-SourcePassword` | Wi-Fi password for the newly flashed receiver AP during Stage 3 |
 | `-VerifyTimeoutSec` | `75` | Seconds to wait for the newly flashed receiver AP (press `S` to skip) |
@@ -286,15 +289,16 @@ Prerequisites: `scoop install dfu-util`, a WinUSB driver for the `STM32 BOOTLOAD
 Copy [fc_flash.cfg.example](fc_flash.cfg.example) to `fc_flash.cfg` (gitignored) to pre-define paths and options next to the script (`-Config <file>` loads another one, `-Config none` ignores it). Uncomment a line and set a value to fix it; leave it commented (or empty) and the script opens a file picker **only for that path** when run interactively. `Dump = none` / `OsdCli = none` skips that stage without a dialog. Relative paths are resolved from the config file's folder. Precedence: **command line > `fc_flash.cfg` > file dialog**.
 
 ```ini
-Firmware = ..\MILBETA_v218.2\v218 - 454\betaflight_4.5.4_STM32H743_MATEKH743.hex
-# Dump   = ..\betaflight backups\gen_cherry_stock.txt   <- commented: you will be asked to pick it
-OsdCli   = ..\betaflight backups\osd.txt
+Firmware = ..\firmware\betaflight_4.5.4_STM32F405_TARGET.hex
+# Dump   = ..\backups\diff_all.txt   <- commented: you will be asked to pick it
+OsdCli   = ..\backups\osd.txt
 ```
 
 Cancel on the dump/OSD dialog = skip that stage.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
+| `-Config` | `fc_flash.cfg` (if present) | Config file path (`none` ignores default `fc_flash.cfg`) |
 | `-Firmware` | *(dialog)* | `.hex` or `.bin` firmware |
 | `-Dump` / `-OsdCli` | *(dialog)* | CLI text files; `save`/`exit`/comments are filtered, `save` is sent once at the end |
 | `-DfuUtil` | auto | Path to `dfu-util.exe` (script dir, `tools\`, `PATH`, Scoop) |
@@ -308,6 +312,7 @@ Cancel on the dump/OSD dialog = skip that stage.
 | `-Loop` | off | Repeat for the next FC |
 | `-DryRun` | off | Print the plan only |
 | `-DfuWaitSec` / `-PortWaitSec` / `-ReplugWaitSec` / `-CmdTimeoutMs` | `120` / `35` / `120` / `3000` | Timeouts |
+| `-AccSettleSec` / `-AccCalibWaitMs` | `2` / `2500` | Seconds to wait before accelerometer calibration / ms to wait for sampling and save |
 | `-LogsDir` | `.\logs` | Where `fc_flash_<timestamp>.log` is written |
 
 Run with `powershell -ExecutionPolicy Bypass -File .\fc_flash.ps1 ...` if script execution is restricted. If the dump was taken from a different target/version than the flashed firmware, the script warns and lists every `###ERROR` line in the summary and log.

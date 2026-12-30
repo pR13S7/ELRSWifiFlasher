@@ -1,4 +1,5 @@
 #include "board_config.h"
+#include <errno.h>
 
 BridgeWebServer server(80);
 
@@ -29,17 +30,18 @@ static bool isValidHexMd5(const String& s) {
 static bool parsePositiveSize(const String& s, size_t& out) {
     String t = s;
     t.trim();
-    if (t.length() == 0 || t[0] == '-') return false;
+    if (t.length() == 0 || t[0] < '0' || t[0] > '9') return false;
+    errno = 0;
     char* endPtr = nullptr;
     unsigned long val = strtoul(t.c_str(), &endPtr, 10);
-    if (endPtr == t.c_str() || *endPtr != '\0' || val == 0) return false;
+    if (errno == ERANGE || endPtr == t.c_str() || *endPtr != '\0' || val == 0) return false;
     out = (size_t)val;
     return true;
 }
 
 static void handleInfo() {
     char buf[320];
-    snprintf(
+    int n = snprintf(
         buf, sizeof(buf),
         "{\"chip\":\"%s\",\"bridgeVersion\":\"%s\",\"channel\":%d,\"chipId\":\"%06X\",\"mac\":\"%s\",\"sketchSize\":%u,\"freeSketchSpace\":%u,\"maxOtaSpace\":%u,\"flashSize\":%u}",
         bridgeChipName(),
@@ -53,6 +55,10 @@ static void handleInfo() {
         (unsigned)bridgeGetFlashSize()
     );
     server.sendHeader("Connection", "close");
+    if (n <= 0 || (size_t)n >= sizeof(buf)) {
+        server.send(500, "application/json", "{\"error\":\"info buffer overflow\"}");
+        return;
+    }
     server.send(200, "application/json", buf);
 }
 
@@ -89,6 +95,10 @@ static bool beginUpdateFromHeader() {
     }
 
     // ESP8285 internal 1 MB flash requires DOUT mode (header byte 2 == 0x03).
+    if (bridgeRequireDout() && isGzip && !allowNonDout) {
+        uploadErr = "Gzip upload blocked on DOUT-required chip";
+        return false;
+    }
     if (bridgeRequireDout() && isRawEsp && headerBuf[2] != 0x03 && !allowNonDout) {
         uploadErr = "Non-DOUT flash mode rejected";
         return false;
@@ -162,6 +172,7 @@ static void handleUpdateUpload() {
                 uploadErr = "Invalid X-MD5 header";
                 return;
             }
+            md5.toLowerCase();
             expectedMd5 = md5;
         }
 
@@ -211,7 +222,8 @@ static void handleUpdateUpload() {
             bridgeAbortUpdate();
             return;
         }
-        if (!Update.end(true)) {
+        bool allowRemaining = (isGzipUpload || expectedSize == 0);
+        if (!Update.end(allowRemaining)) {
             uploadErr = bridgeGetUpdateError();
             return;
         }

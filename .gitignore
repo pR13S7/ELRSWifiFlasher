@@ -7,3 +7,4 @@ firmware/*/targets/*
 !firmware/*/targets/.gitkeep
 /fc_flash.cfg
 /docs
+/tests/__pycache__

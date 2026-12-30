@@ -3,7 +3,7 @@
 #include <Arduino.h>
 
 #ifndef BRIDGE_FW_VERSION
-    #define BRIDGE_FW_VERSION "1.1.0"
+    #define BRIDGE_FW_VERSION "1.1.1"
 #endif
 
 #if defined(ESP8266)
@@ -57,7 +57,10 @@ inline uint32_t bridgeGetChipId() {
 #if defined(ESP8266)
     return ESP.getChipId();
 #else
-    return (uint32_t)(ESP.getEfuseMac() & 0xFFFFFFULL);
+    uint64_t mac = ESP.getEfuseMac();
+    return ((uint32_t)((mac >> 24) & 0xFFULL) << 16) |
+           ((uint32_t)((mac >> 32) & 0xFFULL) << 8)  |
+           ((uint32_t)((mac >> 40) & 0xFFULL));
 #endif
 }
 
@@ -111,6 +114,10 @@ inline void bridgeAbortUpdate() {
     }
 #else
     if (Update.isRunning()) {
+        if (!Update.hasError() && Update.remaining() == 0) {
+            uint8_t dummy = 0;
+            Update.write(&dummy, 1);
+        }
         Update.end(false);
     }
 #endif
