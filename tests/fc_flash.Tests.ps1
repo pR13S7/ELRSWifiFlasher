@@ -266,6 +266,40 @@ try {
             $defLogs = Resolve-LogsDir -LogsDirValue "" -ScriptRoot $tmpDir -CfgBase $cfgDir -FromCli $false
             Assert-Equal (Join-Path $tmpDir "logs") $defLogs
         }
+
+        It "keeps fc_flash.cfg.example pure ASCII and in sync with all fc_flash.ps1 config keys" {
+            $examplePath = Join-Path $repoRoot "fc_flash.cfg.example"
+            Assert-True (Test-Path -LiteralPath $examplePath -PathType Leaf) "fc_flash.cfg.example missing"
+
+            $bytes = [IO.File]::ReadAllBytes($examplePath)
+            $nonAscii = @($bytes | Where-Object { $_ -gt 127 })
+            Assert-Equal 0 $nonAscii.Count "fc_flash.cfg.example contains non-ASCII bytes"
+
+            $uncommented = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($line in [IO.File]::ReadAllLines($examplePath, [Text.Encoding]::UTF8)) {
+                $m = [regex]::Match($line, '^# ([A-Za-z][A-Za-z0-9_]*\s*=\s*.+)$')
+                if ($m.Success) { $uncommented.Add($m.Groups[1].Value) }
+            }
+            $tmpCfg = Join-Path $tmpDir "uncommented_example.cfg"
+            [IO.File]::WriteAllLines($tmpCfg, $uncommented.ToArray(), [Text.Encoding]::UTF8)
+
+            $parsed = Read-FlashConfig -Path $tmpCfg
+            Assert-Equal 0 $parsed.UnknownKeys.Count ("Unknown keys in fc_flash.cfg.example: " + ($parsed.UnknownKeys -join ', '))
+
+            $expectedKeys = @($script:CfgStringKeys) + @($script:CfgIntKeys) + @($script:CfgBoolKeys)
+            Assert-Equal $expectedKeys.Count $parsed.Values.Count "fc_flash.cfg.example key count mismatch"
+            foreach ($k in $expectedKeys) {
+                Assert-True ($parsed.Values.ContainsKey($k)) "fc_flash.cfg.example is missing key '$k'"
+            }
+            foreach ($k in $script:CfgIntKeys) {
+                $n = 0
+                Assert-True ([int]::TryParse([string]$parsed.Values[$k], [ref]$n)) "fc_flash.cfg.example int key '$k' has non-integer value '$($parsed.Values[$k])'"
+            }
+            foreach ($k in $script:CfgBoolKeys) {
+                $b = ConvertTo-ConfigBool -Value ([string]$parsed.Values[$k]) -KeyName $k
+                Assert-True ($b -is [bool]) "fc_flash.cfg.example bool key '$k' failed boolean conversion"
+            }
+        }
     }
 
     Describe "CLI Replay Helpers and Failure Summary" {

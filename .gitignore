@@ -6,5 +6,7 @@ firmware/*/bridge/*
 firmware/*/targets/*
 !firmware/*/targets/.gitkeep
 /fc_flash.cfg
+/dfu-util.exe
+/tools/
 /docs
 /tests/__pycache__

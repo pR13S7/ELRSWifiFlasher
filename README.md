@@ -1,6 +1,6 @@
-# Wi-Fi OTA Bridge & Conveyor (ESP8285 / ESP32)
+# Wi-Fi OTA Bridge, Conveyor & FC Flasher
 
-A multi-chip Wi-Fi OTA bridge firmware and single-file Windows PowerShell conveyor (`auto_conv.ps1`) for batch-flashing ExpressLRS / MILELRS and compatible ESP-based receivers over Wi-Fi.
+A multi-chip Wi-Fi OTA bridge firmware and single-file Windows PowerShell conveyor (`auto_conv.ps1`) for batch-flashing ExpressLRS / MILELRS and compatible ESP-based receivers over Wi-Fi, plus a standalone Betaflight flight controller flasher ([`fc_flash.ps1`](#fc-flasher-fc_flashps1)) for STM32/AT32 DFU flashing, CLI dump/OSD replay, and MSP accelerometer calibration.
 
 Flashing runs in three stages:
 
@@ -132,10 +132,11 @@ ota_bridge/
 │       ├── bridge/
 │       └── targets/
 └── logs/
-    └── <chip>/                 # flashed_log.txt & flashed_bssids.txt (auto-created)
+    ├── <chip>/                 # flashed_log.txt & flashed_bssids.txt (auto-created)
+    └── fc_flash_<ts>.log       # Per-run log created by fc_flash.ps1 (skipped in -DryRun)
 ```
 
-> Built binaries under `firmware/*/bridge/`, user firmwares under `firmware/*/targets/`, and `logs/` are gitignored by default. Copying the project folder with prebuilt `firmware/<chip>/bridge/` files allows running on bench laptops without PlatformIO installed.
+> Built binaries under `firmware/*/bridge/`, user firmwares under `firmware/*/targets/`, `logs/`, `fc_flash.cfg`, `dfu-util.exe`, and `tools/` are gitignored by default. Copying the project folder with prebuilt `firmware/<chip>/bridge/` files allows running on bench laptops without PlatformIO installed.
 
 ## Supported Chips
 
@@ -261,14 +262,35 @@ Stop the conveyor at any time with `Ctrl+C`.
 
 ## FC Flasher (`fc_flash.ps1`)
 
-A separate single-file script that takes a flight controller in **STM32/AT32 DFU boot mode** all the way to a configured quad:
+A separate single-file script that takes a flight controller in **STM32/AT32 DFU boot mode** (`0483:df11` STM32, `2e3c:df11` AT32) all the way to a configured quad:
 
-1. Flash firmware (`.hex` or `.bin`) with `dfu-util` (full chip erase by default).
-2. Wait for the Betaflight USB COM port (checks that the FC is a regular openable Betaflight VCP device, not stuck in STM32/AT32 DFU bootloader mode; prompts to unplug and re-plug the USB cable if needed), replay a **Betaflight dump / `diff all`** through the CLI, `save`.
-3. Replay an **OSD CLI** file, `save`.
-4. **Calibrate the accelerometer** automatically over MSP (`MSP_ACC_CALIBRATION`) and report the resulting roll/pitch.
+1. **DFU Flash:** Converts Intel `.hex` images (filling gaps up to 4 KB with `0xFF` and preserving multi-segment layouts such as external flash at `0x90000000`) into temporary raw `.bin` files in `%TEMP%`, maps each segment to its matching DFU `alt` setting, and flashes via `dfu-util` (`:mass-erase:force` once per alt by default, `:leave` on the final segment).
+2. **VCP Wait & Dump Replay:** Waits for the Betaflight USB VCP COM port (`0483:5740` STM32 or `2e3c:*` AT32, verifying it is not stuck in DFU bootloader mode and can actually be opened; prompts to unplug and re-plug the USB cable if needed), replays a **Betaflight dump / `diff all`** through the CLI, and sends `save`.
+3. **OSD Replay:** Reconnects after reboot, replays an **OSD CLI** file, and sends `save`.
+4. **Accelerometer Calibration:** Connects over MSP v1, checks `MSP_STATUS` (101) to skip safely if no accelerometer is active or the FC is armed, sends `MSP_ACC_CALIBRATION` (205), and reads `MSP_ATTITUDE` (108) to report the resulting roll/pitch.
 
-Prerequisites: `scoop install dfu-util`, a WinUSB driver for the `STM32 BOOTLOADER` device (the one Betaflight Configurator uses), and Betaflight Configurator closed. Keep the FC flat and still when the script reaches the calibration step.
+```mermaid
+flowchart TD
+    A["Resolve Config & Inputs\n(CLI > fc_flash.cfg > Dialog)"] --> B{"-SkipFlash?"}
+    B -- No --> C["Parse .hex / .bin\nExport temp .bin segments"]
+    C --> D["Wait DFU (0483:df11 / 2e3c:df11)\nFlash via dfu-util"]
+    D --> E["Wait Betaflight VCP COM Port"]
+    B -- Yes --> E
+    E -- "Stuck in DFU / Port Busy" --> R["Prompt Unplug & Re-plug USB\n(without holding BOOT)"]
+    R --> E
+    E -- Ready --> F{"Dump file?"}
+    F -- Yes --> G["CLI: version check + replay dump + save\nWait reboot"]
+    F -- No --> H{"OSD CLI file?"}
+    G --> H
+    H -- Yes --> I["CLI: replay OSD + save\nWait reboot"]
+    H -- No --> J{"-SkipAccCalib?"}
+    I --> J
+    J -- No --> K["MSP v1: MSP_STATUS ->\nMSP_ACC_CALIBRATION -> MSP_ATTITUDE"]
+    J -- Yes --> L["Print Summary & Exit\n(or prompt next FC in -Loop)"]
+    K --> L
+```
+
+Prerequisites: `scoop install dfu-util` (or drop `dfu-util.exe` into the repo root or `tools\`), a WinUSB driver for the `STM32 BOOTLOADER` device (installable via Zadig or ImpulseRC Driver Fixer), and Betaflight Configurator closed. Keep the FC flat and still when the script reaches the calibration step.
 
 ```powershell
 # fully pre-configured
@@ -286,7 +308,7 @@ Prerequisites: `scoop install dfu-util`, a WinUSB driver for the `STM32 BOOTLOAD
 
 ### Config file (`fc_flash.cfg`)
 
-Copy [fc_flash.cfg.example](fc_flash.cfg.example) to `fc_flash.cfg` (gitignored) to pre-define paths and options next to the script (`-Config <file>` loads another one, `-Config none` ignores it). Uncomment a line and set a value to fix it; leave it commented (or empty) and the script opens a file picker **only for that path** when run interactively. `Dump = none` / `OsdCli = none` skips that stage without a dialog. Relative paths are resolved from the config file's folder. Precedence: **command line > `fc_flash.cfg` > file dialog**.
+Copy [fc_flash.cfg.example](fc_flash.cfg.example) to `fc_flash.cfg` (gitignored) to pre-define paths and options next to the script (`-Config <file>` loads another one, `-Config none` or `-Config skip` ignores it). Uncomment a line and set a value to fix it; leave it commented (or empty) and the script opens a file picker **only for that path** when run interactively. `Dump = none` (or `skip`) and `OsdCli = none` (or `skip`) skip that stage without a dialog. Booleans accept `true`/`false`, `yes`/`no`, `1`/`0`, or `on`/`off`. Relative paths (including `LogsDir` and `DfuUtil`) are resolved from the config file's folder when set in the config file. Unknown keys log a warning and are ignored. Precedence: **command line > `fc_flash.cfg` > file dialog**.
 
 ```ini
 Firmware = ..\firmware\betaflight_4.5.4_STM32F405_TARGET.hex
@@ -298,21 +320,41 @@ Cancel on the dump/OSD dialog = skip that stage.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `-Config` | `fc_flash.cfg` (if present) | Config file path (`none` ignores default `fc_flash.cfg`) |
+| `-Config` | `fc_flash.cfg` (if present) | Config file path (`none` or `skip` ignores default `fc_flash.cfg`) |
 | `-Firmware` | *(dialog)* | `.hex` or `.bin` firmware |
 | `-Dump` / `-OsdCli` | *(dialog)* | CLI text files; `save`/`exit`/comments are filtered, `save` is sent once at the end |
-| `-DfuUtil` | auto | Path to `dfu-util.exe` (script dir, `tools\`, `PATH`, Scoop) |
+| `-DfuUtil` | auto | Path to `dfu-util.exe` (script dir, `tools\`, `tools\dfu-util\`, `PATH`, Scoop) |
 | `-BinAddress` | `0x08000000` | Flash address for raw `.bin` input |
-| `-ComPort` | auto | Force a COM port |
+| `-ComPort` | auto | Force a COM port (required in `-SkipFlash` mode if multiple Betaflight VCP ports are connected) |
 | `-NoFullErase` | off | Disable full chip erase (`:mass-erase:force`) |
 | `-SkipFlash` | off | Skip DFU flashing |
-| `-SkipAccCalib` | off | Skip accelerometer calibration |
-| `-PromptBeforeCalib` | off | Ask for Enter before calibrating |
+| `-SkipAccCalib` | off | Skip MSP accelerometer calibration |
+| `-PromptBeforeCalib` | off | Ask for Enter before calibrating (type `s` to skip) |
 | `-NoDialogs` | off | Never open file pickers |
 | `-Loop` | off | Repeat for the next FC |
-| `-DryRun` | off | Print the plan only |
-| `-DfuWaitSec` / `-PortWaitSec` / `-ReplugWaitSec` / `-CmdTimeoutMs` | `120` / `35` / `120` / `3000` | Timeouts |
+| `-DryRun` | off | Print the plan only (does not touch hardware or create a log file) |
+| `-DfuWaitSec` / `-PortWaitSec` / `-ReplugWaitSec` / `-CmdTimeoutMs` | `120` / `35` / `120` / `3000` | Timeouts (`defaults` and `batch end` auto-extend to at least `10000 ms`) |
 | `-AccSettleSec` / `-AccCalibWaitMs` | `2` / `2500` | Seconds to wait before accelerometer calibration / ms to wait for sampling and save |
 | `-LogsDir` | `.\logs` | Where `fc_flash_<timestamp>.log` is written |
 
-Run with `powershell -ExecutionPolicy Bypass -File .\fc_flash.ps1 ...` if script execution is restricted. If the dump was taken from a different target/version than the flashed firmware, the script warns and lists every `###ERROR` line in the summary and log.
+### Behavior & Troubleshooting (`fc_flash.ps1`)
+
+- **Execution policy:** Run with `powershell -ExecutionPolicy Bypass -File .\fc_flash.ps1 ...` if script execution is restricted.
+- **DFU driver check:** If Windows detects the DFU device (`STM32 BOOTLOADER`) but `dfu-util` cannot open it after 5 seconds, the script warns you to install WinUSB (via Zadig or ImpulseRC Driver Fixer) and close Betaflight Configurator.
+- **Port recovery:** If the FC remains in DFU mode after flashing, or if the COM port cannot be opened (for example, held by Betaflight Configurator, WebSerial, VS Code/PlatformIO, or a slicer), the script prompts you to unplug and re-plug the USB cable without holding BOOT.
+- **CLI checks & exit status:** Before replaying a dump, the script compares `version` against the dump header (`# Betaflight / ...`) and warns on target or version mismatch. It tracks `###ERROR`, `Invalid name`, `Invalid value`, `Unknown command`, `Parse error`, and line timeouts, lists them in the summary and log, and exits with code `1` if any CLI error, timeout, or accelerometer calibration failure occurs (in `-Loop` mode it logs the error and prompts for the next FC).
+- **MSP calibration warnings:** Calibration is skipped if `MSP_STATUS` reports no accelerometer (`acc_hardware = NONE`) or an armed state. After calibration, the script warns if roll or pitch is more than `5 deg` from level.
+
+## Running Tests
+
+Run the Windows PowerShell 5.1 unit test suite (`auto_conv.Tests.ps1` and `fc_flash.Tests.ps1`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
+```
+
+Run the Python unit tests for `scripts/export_firmware.py`:
+
+```powershell
+python -m unittest discover -s tests -p "test_*.py" -v
+```
